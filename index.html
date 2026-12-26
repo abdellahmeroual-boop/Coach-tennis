@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Mon coach</title>
+<meta name="claude:search" content="Entraîneur de tennis en réalité virtuelle (WebXR) pour casque Quest, avec un coach présent sur le court qui repère la faute à chaque frappe, l'explique à voix haute et la remontre. On travaille le coup droit, le revers et le service avec des leçons commentées à voix haute, un aperçu de chaque exercice, une raquette fantôme à suivre, puis des balles notées sur la préparation, le point d'impact, la trajectoire, le tamis et la finition. Sans casque, un joueur en 3D montre chaque geste au ralenti. Court en terre battue.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@500;700;900&display=swap">
+<style>
+:root{color-scheme:light;--clay:#c4552d;--deep:#12382f;--line:#fffaf0;--ball:#dcf03c}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0;overflow:hidden;background:#a9d3e8;color:var(--line);font:500 16px/1.45 Rubik,system-ui,sans-serif}
+canvas{position:fixed;top:0;left:0;display:block;touch-action:none}
+button{font:inherit;border:0;cursor:pointer;min-height:46px;border-radius:10px;touch-action:manipulation}
+button:focus-visible,input:focus-visible{outline:3px solid #fff;outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{position:fixed;inset:16px 16px auto;z-index:1;pointer-events:none;color:var(--line);text-shadow:0 1px 10px #12382f,0 0 3px #12382f}
+h1{font-size:clamp(36px,9vw,64px);font-weight:900;line-height:1;margin:0;letter-spacing:-.02em}
+header p{margin:6px 0 0;max-width:32ch}
+#panel{position:fixed;z-index:1;left:0;right:0;bottom:0;background:var(--deep);padding:14px 16px 18px}
+#in{max-width:640px;margin:auto;display:grid;gap:10px}
+#phase{min-height:76px}@media(max-width:560px){#phase{min-height:100px}}
+#phase b{display:block;font-size:21px;font-weight:700;color:var(--ball)}
+.row{display:flex;gap:8px}
+.row button{flex:1;background:#245346;color:var(--line);padding:0 6px}
+.row button:disabled{opacity:.45}
+[hidden]{display:none!important}
+.row button[aria-pressed=true]{background:var(--line);color:var(--deep);font-weight:700}
+label{display:flex;align-items:center;gap:12px;font-size:15px}
+input[type=range]{flex:1;height:32px;accent-color:var(--ball)}
+#vr{background:var(--ball);color:var(--deep);font-weight:700;font-size:18px}
+#vr:disabled{background:#245346;color:#c9d8d0;cursor:default}
+#note{margin:0;font-size:14px}
+</style>
+<header><h1>Mon coach</h1></header>
+<div id="panel"><div id="in">
+  <div id="phase"><b id="pn">Chargement du court…</b><span id="pt"></span></div>
+  <div class="row" id="ctl" hidden><button id="c-prev">Précédent</button><button id="c-pause">Pause</button><button id="c-next">Suivant</button></div>
+  <div class="row" id="modes"><button id="m-libre" data-m="libre">Geste libre</button><button id="m-lecon" data-m="lecon">Leçon audio</button><button id="m-apercu" data-m="apercu">Exercices</button></div>
+  <div class="row" id="row"><button id="s-cd" data-s="cd">Coup droit</button><button id="s-rv" data-s="rv">Revers</button><button id="s-sv" data-s="sv">Service</button></div>
+  <label for="speed" id="lsp">Vitesse <input id="speed" type="range" min="10" max="100" value="35"><span id="sv">35 %</span></label>
+  <button id="vr" disabled>Recherche du casque…</button>
+  <p id="note">Au casque : dragonne au poignet et 2 m libres autour de toi.</p>
+</div></div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+let T;
+let TX = null, DG = {}, MOTS = {}, CO = { peau: '#c98f6b', cheveux: '#2b1d18', casquette: true };
+try { TX = (await import('./textes.js')).default; const d = await import('./diag.js'); DG = d.default; MOTS = d.MOTS; CO = (await import('./coach.js')).default; } catch (e) {}
+try { T = await import('https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js'); }
+catch (e) { $('pn').textContent = 'Impossible de charger le moteur 3D'; $('pt').textContent = 'Vérifie la connexion internet, puis recharge la page.'; throw e; }
+const V = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z), { clamp, lerp } = T.MathUtils;
+
+/* ---------- réglages ---------- */
+const CFG = {
+  serie: 10,          // balles par série
+  pause: 4.5,         // secondes entre deux balles, pour lire le retour
+  restitution: 0.4,   // nervosité du cordage
+  sweet: [0.155, 0.2] // demi-largeur et demi-longueur du tamis, un peu généreuses
+};
+// zones visées. impact = distance devant la tête, lat = distance sur le côté, monte = angle bas vers haut, tamis = ouverture
+const GOAL = {
+  cd:  { impact: [0.28, 0.68], lat: [0.5, 1.0],  monte: [10, 40], tamis: [-14, 4] },
+  rv2: { impact: [0.25, 0.65], lat: [0.35, 0.9], monte: [10, 40], tamis: [-14, 4] },
+  rv1: { impact: [0.4, 0.85],  lat: [0.45, 1.0], monte: [8, 40],  tamis: [-14, 5] },
+  sv:  { impact: [0.08, 0.6],  tamis: [-16, 2] }
+};
+
+/* ---------- gestes de référence (droitier, yeux à 1,65 m, x droite, z vers l'arrière) ----------
+   [temps, main xyz, direction du manche vers la tête xyz, autre main xyz, rotation des épaules en degrés] */
+const MOVES = {
+  cd: { dur: 1.5, keys: [
+    [0,    [.12, 1.05, -.42], [-.3, .75, -.5], [-.05, 1.12, -.5], 0],
+    [.36,  [.5, 1.22, .16],   [.3, .85, .4],   [.4, 1.25, -.35], -80],
+    [.55,  [.58, .8, .28],    [.4, -.25, .85], [.15, 1.2, -.42], -68],
+    [.68,  [.34, .98, -.42],  [1, -.08, .05],  [-.15, 1.1, -.2], -12],
+    [.78,  [.1, 1.2, -.66],   [.6, .35, -.7],  [-.2, 1.1, -.18], 15],
+    [1,    [-.33, 1.42, -.24],[-.5, .25, .8],  [-.3, 1.2, -.22], 45]],
+    phases: [['Attente', 'Raquette devant toi, genoux souples, petit appui quand l\'adversaire frappe.'], ['Préparation', 'Tourne les épaules dès que la balle vient vers toi, pas seulement le bras.'], ['Descente', 'La tête de raquette passe sous la hauteur de la balle.'], ['Impact', 'Devant le corps, tamis vertical, bras relâché.'], ['Accompagnement', 'Continue vers le filet pendant que la raquette monte.'], ['Finition', 'La main termine au-dessus de l\'épaule opposée.']] },
+  rv2: { dur: 1.5, keys: [
+    [0,    [.05, 1.05, -.42], [-.3, .75, -.5],  null, 0],
+    [.36,  [-.4, 1.15, .08],  [-.35, .8, .5],   null, 80],
+    [.55,  [-.46, .82, .16],  [-.4, -.22, .88], null, 70],
+    [.68,  [-.18, .96, -.44], [-1, -.08, .05],  null, 18],
+    [.78,  [.05, 1.18, -.62], [-.6, .35, -.7],  null, -12],
+    [1,    [.33, 1.42, -.2],  [.5, .25, .8],    null, -42]],
+    phases: [['Attente', 'Raquette devant toi, les deux mains déjà sur le manche.'], ['Préparation', 'Tourne les épaules, les deux mains restent ensemble.'], ['Descente', 'La tête de raquette passe sous la hauteur de la balle.'], ['Impact', 'Devant la hanche avant, tamis vertical, la main du haut pousse.'], ['Accompagnement', 'Traverse la balle vers le filet en montant.'], ['Finition', 'Les mains terminent au-dessus de l\'épaule opposée.']] },
+  rv1: { dur: 1.5, keys: [
+    [0,    [.05, 1.05, -.42], [-.3, .75, -.5],  [-.12, 1.2, -.5], 0],
+    [.36,  [-.38, 1.2, .06],  [-.2, .85, .45],  [-.42, 1.35, .1], 88],
+    [.55,  [-.42, .85, .1],   [-.4, -.2, .88],  [-.4, 1.0, .2], 82],
+    [.68,  [-.28, .98, -.6],  [-1, -.05, .03],  [-.35, .95, .2], 52],
+    [.78,  [.05, 1.25, -.75], [-.6, .5, -.6],   [-.35, 1.0, .28], 40],
+    [1,    [.55, 1.62, -.35], [.35, .9, .1],    [-.35, 1.05, .35], 22]],
+    phases: [['Attente', 'Raquette devant toi, l\'autre main tient le cœur.'], ['Préparation', 'Épaules bien de profil, l\'autre main tire la raquette en arrière.'], ['Descente', 'Bras relâché, la tête de raquette passe sous la balle.'], ['Impact', 'Plus tôt qu\'en coup droit : loin devant, bras tendu, poignet ferme.'], ['Accompagnement', 'La main monte vers le filet, l\'autre bras reste derrière.'], ['Finition', 'Bras haut et ouvert, poitrine encore de profil.']] },
+  sv: { dur: 2.2, keys: [
+    [0,    [.12, 1.05, -.42], [-.15, .35, -.9], [.0, 1.05, -.5], -45],
+    [.36,  [.45, 1.5, .18],   [-.1, .95, -.1],  [-.12, 2.12, -.32], -80],
+    [.55,  [.34, 1.62, .22],  [.05, -.9, .35],  [-.1, 1.6, -.32], -55],
+    [.68,  [.2, 2.06, -.3],   [0, 1, -.06],     [-.12, 1.15, -.15], 0],
+    [.78,  [.0, 1.45, -.62],  [-.2, -.3, -.9],  [-.15, 1.1, -.12], 28],
+    [1,    [-.4, .8, -.22],   [-.35, -.6, .6],  [-.25, 1.1, -.1], 55]],
+    phases: [['Départ', 'De profil, balle et raquette ensemble, prise marteau.'], ['Position trophée', 'Bras de lancer tendu vers la balle, coude de frappe à hauteur d\'épaule.'], ['Boucle', 'La tête de raquette tombe dans ton dos, le coude reste haut.'], ['Impact', 'Bras tendu au plus haut, légèrement devant toi.'], ['Accompagnement', 'L\'avant-bras tourne vers l\'extérieur, la raquette plonge.'], ['Finition', 'La main termine en bas, du côté opposé.']] }
+};
+const REACH = 0.47; // de la main au centre du tamis
+/* pose interpolée (Hermite) à l'instant u, pour une taille et un côté donnés */
+function pose(id, u, k = 1, side = 1) {
+  const K = MOVES[id].keys; let i = 0; while (i < K.length - 2 && u > K[i + 1][0]) i++;
+  const a = K[i], b = K[i + 1], p = K[i - 1] || a, n = K[i + 2] || b, h = b[0] - a[0], t = clamp((u - a[0]) / h, 0, 1), t2 = t * t, t3 = t2 * t;
+  const f = (P, A, B, N) => { const ma = p === a ? 0 : (B - P) / (b[0] - p[0]) * h, mb = n === b ? 0 : (N - A) / (n[0] - a[0]) * h; return (2 * t3 - 3 * t2 + 1) * A + (t3 - 2 * t2 + t) * ma + (3 * t2 - 2 * t3) * B + (t3 - t2) * mb; };
+  const vec = c => a[c] ? V(...[0, 1, 2].map(j => f(p[c][j], a[c][j], b[c][j], n[c][j]))) : null;
+  const hand = vec(1), dir = vec(2).normalize(), off = vec(3) || hand.clone().addScaledVector(dir, 0.1);
+  hand.multiplyScalar(k); off.multiplyScalar(k); hand.x *= side; dir.x *= side; off.x *= side;
+  return { hand, dir, off, turn: f(p[4], a[4], b[4], n[4]) * side * Math.PI / 180, center: hand.clone().addScaledVector(dir, REACH) };
+}
+function faceNormal(id, u, k, side, dir) { // le tamis regarde là où va la raquette
+  const n = pose(id, Math.min(1, u + .02), k, side).center.sub(pose(id, Math.max(0, u - .02), k, side).center); n.y *= .15; if (Math.abs(u - .68) < .03) n.set(0, 0, -1);
+  n.addScaledVector(dir, -n.dot(dir)); return n.lengthSq() < 1e-8 ? V(0, 0, -1) : n.normalize();
+}
+
+/* ---------- rendu ---------- */
+const renderer = new T.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.xr.enabled = true; renderer.xr.setReferenceSpaceType('local-floor'); renderer.xr.setFoveation(0.6);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+const scene = new T.Scene(); scene.fog = new T.Fog(0xf2d9b8, 45, 190);
+const camera = new T.PerspectiveCamera(50, 1, 0.05, 250), rig = new T.Group(); rig.add(camera); scene.add(rig);
+const inXR = () => renderer.xr.isPresenting;
+function resize() { if (inXR()) return; const h = Math.max(200, innerHeight - $('panel').offsetHeight); camera.aspect = innerWidth / h; camera.fov = 46; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, h); renderer.render(scene, camera); }
+new ResizeObserver(resize).observe($('panel'));
+addEventListener('resize', resize);
+const lam = (color, o = {}) => new T.MeshLambertMaterial({ color, ...o }), bas = (color, o = {}) => new T.MeshBasicMaterial({ color, ...o });
+const G = { s: new T.SphereGeometry(1, 20, 14), c: new T.CylinderGeometry(1, 1, 1, 14), b: new T.BoxGeometry(1, 1, 1) };
+const mesh = (g, m, x = 0, y = 0, z = 0, sx = 1, sy = sx, sz = sx) => { const o = new T.Mesh(g, m); o.position.set(x, y, z); o.scale.set(sx, sy, sz); return o; };
+
+/* ---------- lumière et ciel de fin d'après-midi ---------- */
+scene.add(new T.HemisphereLight(0xdcebff, 0xc98a62, 1.75)); const sun = new T.DirectionalLight(0xffdfb0, 2.7); sun.position.set(-7, 9, 5); sun.target.position.set(0, 0, -1.5); scene.add(sun, sun.target);
+sun.castShadow = true; sun.shadow.mapSize.set(1024, 1024); Object.assign(sun.shadow.camera, { left: -5, right: 5, top: 5, bottom: -5, near: 1, far: 26 }); sun.shadow.bias = -.0008; sun.shadow.normalBias = .02; sun.shadow.radius = 3;
+{
+  const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 512; const c = cv.getContext('2d'), g = c.createLinearGradient(0, 0, 0, 262);
+  [[0, '#3f86c4'], [.45, '#7fb8dc'], [.78, '#cfe0dd'], [1, '#f7dcb4']].forEach(a => g.addColorStop(...a)); c.fillStyle = g; c.fillRect(0, 0, 1024, 512);
+  let sd = 7; const rn = () => (sd = sd * 16807 % 2147483647) / 2147483647;
+  for (let i = 0; i < 26; i++) { const x = rn() * 1024, y = 120 + rn() * 95, w = 34 + rn() * 80, n = 9 + rn() * 9; for (let j = 0; j < n; j++) { const px = x + (rn() - .5) * w * 2, py = y + (rn() - .5) * 9, q = (5 + rn() * 14) * (y / 170); for (const ox of [-1024, 0, 1024]) { const k = c.createRadialGradient(px + ox, py, 0, px + ox, py, q * 1.8); k.addColorStop(0, 'rgba(255,248,236,.5)'); k.addColorStop(1, 'rgba(255,248,236,0)'); c.fillStyle = k; c.save(); c.translate(0, py * .55); c.scale(1, .45); c.fillRect(px + ox - q * 2, py - q * 2, q * 4, q * 4); c.restore(); } } }
+  const tx = new T.CanvasTexture(cv); tx.colorSpace = T.SRGBColorSpace; const d = new T.Mesh(new T.SphereGeometry(200, 40, 24), new T.MeshBasicMaterial({ map: tx, side: T.BackSide, fog: false, depthWrite: false })); d.renderOrder = -9; scene.add(d);
+}
+
+/* ---------- court ---------- */
+const BASE = -0.3, NET = BASE - 11.885, FAR = BASE - 23.77, SVC = 6.4, MACH = V(0, 1, FAR + 1.6);
+{
+  // terre battue peinte : grain, traces de brosse, zones usées
+  const W = 1300, Hh = 2100, cv = document.createElement('canvas'); cv.width = W; cv.height = Hh; const c = cv.getContext('2d'), k = W / 26, X = x => (x + 13) * k, Y = z => (z - NET + 21) * k;
+  c.fillStyle = '#b04a28'; c.fillRect(0, 0, W, Hh); c.fillStyle = '#c65a33'; c.fillRect(X(-7.6), Y(FAR - 3.6), 15.2 * k, 31 * k);
+  for (let i = 0; i < 260; i++) { c.strokeStyle = i % 2 ? 'rgba(255,205,165,.022)' : 'rgba(95,30,12,.018)'; c.lineWidth = 3 + (i * 7) % 9; const y = i / 260 * Hh; c.beginPath(); c.moveTo(0, y); c.bezierCurveTo(W * .3, y + 14, W * .7, y - 14, W, y + 5); c.stroke(); }
+  for (const [x, z, w, d] of [[0, BASE + .3, 3.4, 1], [0, FAR - .3, 3.4, 1], [0, NET + 6, 2.2, .9], [0, NET - 6, 2.2, .9]]) { c.save(); c.translate(X(x), Y(z)); c.scale(w, d); const g = c.createRadialGradient(0, 0, 0, 0, 0, k); g.addColorStop(0, 'rgba(240,175,130,.38)'); g.addColorStop(1, 'rgba(240,175,130,0)'); c.fillStyle = g; c.fillRect(-k, -k, k * 2, k * 2); c.restore(); }
+  for (let i = 0; i < 42000; i++) { c.fillStyle = Math.random() < .5 ? 'rgba(255,205,170,.16)' : 'rgba(85,25,10,.14)'; const q = Math.random() * 2.4; c.fillRect(Math.random() * W, Math.random() * Hh, q, q); }
+  const tx = new T.CanvasTexture(cv); tx.colorSpace = T.SRGBColorSpace; tx.anisotropy = 8;
+  const f = mesh(new T.PlaneGeometry(26, 42).rotateX(-Math.PI / 2), lam(0xffffff, { map: tx }), 0, 0, NET); f.receiveShadow = true; scene.add(f, mesh(new T.PlaneGeometry(400, 400).rotateX(-Math.PI / 2), lam(0x7da558), 0, -.05, NET));
+  const L = bas(0xfffaf0), line = (x, z, w, d) => scene.add(mesh(G.b, L, x, .003, z, w, .01, d));
+  for (const z of [BASE, FAR]) line(0, z, 10.97, .1); for (const x of [-5.485, 5.485, -4.115, 4.115]) line(x, NET, .06, 23.77);
+  for (const s of [-1, 1]) line(0, NET + s * SVC, 8.23, .06); line(0, NET, .06, SVC * 2); line(0, BASE - .1, .06, .2);
+  // filet
+  const nc = document.createElement('canvas'); nc.width = nc.height = 32; const n = nc.getContext('2d'); n.strokeStyle = '#1c2a26'; n.lineWidth = 4; n.strokeRect(0, 0, 32, 32); const nt = new T.CanvasTexture(nc); nt.wrapS = nt.wrapT = T.RepeatWrapping; nt.repeat.set(170, 13);
+  scene.add(mesh(new T.PlaneGeometry(12.8, .92), bas(0xffffff, { map: nt, transparent: true, side: T.DoubleSide }), 0, .47, NET), mesh(G.b, L, 0, .93, NET, 12.8, .07, .03));
+  for (const s of [-1, 1]) scene.add(mesh(G.c, lam(0x12382f), s * 6.4, .53, NET, .045, 1.07, .045));
+  // bâches, avec liseré clair
+  const tarp = lam(0x1f6552), rim = lam(0xfffaf0), post = lam(0x12382f);
+  for (const [x, z, w, d] of [[0, NET - 20.9, 26, .1], [0, NET + 20.9, 26, .1], [-13, NET, .1, 42], [13, NET, .1, 42]]) scene.add(mesh(G.b, tarp, x, 1.25, z, w, 2.5, d), mesh(G.b, rim, x, 2.2, z, w + .02, .07, d + .03), mesh(G.b, post, x, 2.53, z, w + .05, .06, d + .06));
+  // arbres : boules ombrées vers le bas, cyprès derrière
+  const shade = g => { const q = g.attributes.position, a = []; g.computeBoundingBox(); const { min, max } = g.boundingBox; for (let i = 0; i < q.count; i++) { const v = .5 + .62 * (q.getY(i) - min.y) / (max.y - min.y); a.push(v, v, v * .92); } g.setAttribute('color', new T.Float32BufferAttribute(a, 3)); return g; };
+  const N = 64, bl = new T.InstancedMesh(shade(new T.IcosahedronGeometry(1, 2)), lam(0xffffff, { vertexColors: true }), N * 4), tr = new T.InstancedMesh(G.c, lam(0x6d4a38), N), cy = new T.InstancedMesh(shade(new T.ConeGeometry(1, 1, 9, 4)), lam(0xffffff, { vertexColors: true }), 26), o = new T.Object3D(), col = new T.Color();
+  for (let i = 0; i < N; i++) { const a = i / N * 6.283, q = 1 + .16 * Math.sin(i * 7.3), x = Math.sin(a) * 23 * q, z = NET - Math.cos(a) * 32 * q, h = 1 + .28 * Math.sin(i * 4.1);
+    o.rotation.set(0, i, 0); o.position.set(x, 1.4 * h, z); o.scale.set(.22, 3 * h, .22); o.updateMatrix(); tr.setMatrixAt(i, o.matrix);
+    for (let j = 0; j < 4; j++) { const b = j * 2.1 + i, e = j ? 1.25 : 0; o.position.set(x + Math.sin(b) * e, (3.7 + (j ? Math.sin(b * 3) * .6 : 1)) * h, z + Math.cos(b) * e); o.scale.set(1.75 * h, 1.45 * h, 1.75 * h); o.updateMatrix(); bl.setMatrixAt(i * 4 + j, o.matrix); bl.setColorAt(i * 4 + j, col.setHSL(.25 + .035 * Math.sin(i * 2.3), .36, .4 + .05 * Math.sin(i * 5 + j))); } }
+  for (let i = 0; i < 26; i++) { const a = -1.25 + i / 25 * 2.5; o.rotation.set(0, 0, 0); o.position.set(Math.sin(a) * 40, 4.3, NET - Math.cos(a) * 46); o.scale.set(1.35, 8.6 + Math.sin(i * 3) * 1.6, 1.35); o.updateMatrix(); cy.setMatrixAt(i, o.matrix); cy.setColorAt(i, col.setHSL(.33, .3, .3)); }
+  for (const m of [bl, tr, cy]) { m.frustumCulled = false; scene.add(m); }
+  // collines
+  for (const [d, h, cc] of [[150, 26, 0xa9bfae], [115, 15, 0x8fb084]]) { const P = []; for (let i = 0; i < 90; i++) { const y = j => h * (.55 + .3 * Math.sin(j * .42 + d) + .15 * Math.sin(j * 1.1)), a = i / 90 * 6.283, b = (i + 1) / 90 * 6.283, p1 = [Math.sin(a) * d, -2, Math.cos(a) * d], p2 = [Math.sin(b) * d, -2, Math.cos(b) * d], y1 = y(i), y2 = y((i + 1) % 90); P.push(...p1, ...p2, p2[0], y2, p2[2], ...p1, p2[0], y2, p2[2], p1[0], y1, p1[2]); } scene.add(new T.Mesh(new T.BufferGeometry().setAttribute('position', new T.Float32BufferAttribute(P, 3)), bas(cc, { side: T.DoubleSide, fog: false }))); }
+  // club-house, chaise d'arbitre, bancs et parasols
+  const cream = lam(0xf6e7cc), roof = lam(0xb9583a), wood = lam(0xa9713f), glass = bas(0x5d7f8c), club = new T.Group();
+  club.add(mesh(G.b, cream, 0, 2.6, 0, 13, 5.2, 5)); for (const q of [-1, 1]) { const t = mesh(G.b, roof, 0, 6.1, q * 1.5, 14, .25, 3.8); t.rotation.x = q * .5; club.add(t); } for (let i = -2; i <= 2; i++) club.add(mesh(G.b, rim, i * 2.4, 3.6, 2.51, 1.5, 1.7, .06), mesh(G.b, glass, i * 2.4, 3.6, 2.55, 1.25, 1.45, .06)); club.position.set(7.5, 0, NET - 26.5); scene.add(club);
+  const ump = new T.Group(); for (const a of [-1, 1]) for (const b of [-1, 1]) { const l = mesh(G.c, wood, a * .34, .95, b * .34, .035, 1.95, .035); l.rotation.set(-b * .1, 0, a * .1); ump.add(l); } for (let i = 0; i < 4; i++) ump.add(mesh(G.b, wood, .42 - i * .04, .35 + i * .42, 0, .05, .05, .7)); ump.add(mesh(G.b, wood, 0, 1.9, 0, .62, .07, .62), mesh(G.b, wood, -.29, 2.3, 0, .06, .75, .62)); ump.position.set(-7.5, 0, NET); scene.add(ump);
+  for (const q of [-1, 1]) { const b = new T.Group(); b.add(mesh(G.b, wood, 0, .46, 0, .45, .06, 1.8), mesh(G.b, wood, -.24, .8, 0, .05, .4, 1.8), mesh(G.b, post, 0, .22, .7, .4, .44, .06), mesh(G.b, post, 0, .22, -.7, .4, .44, .06), mesh(G.c, rim, -.4, 1.3, 1.3, .03, 2.6, .03)); const u = mesh(new T.ConeGeometry(1, 1, 8), lam(q < 0 ? 0xf0b93a : 0xe8604a, { side: T.DoubleSide }), -.4, 2.6, 1.3, 1.35, .5, 1.35); b.add(u); b.position.set(-9, 0, NET + q * 3.2); scene.add(b); }
+  for (const [x, z] of [[-13.6, NET - 14], [13.6, NET - 14], [-13.6, NET + 9], [13.6, NET + 9]]) scene.add(mesh(G.c, post, x, 4.5, z, .08, 9, .08), mesh(G.b, rim, x - Math.sign(x) * .4, 9, z, 1.1, .3, .7));
+  const balls = new T.InstancedMesh(G.s, lam(0xdcf03c, { emissive: 0x3c4400 }), 14); for (let i = 0; i < 14; i++) { o.rotation.set(0, 0, 0); o.position.set(-8 + Math.sin(i * 9) * 14 * (i % 2) + (i % 2 ? 8 : 0), .034, NET - 18 - Math.cos(i * 5) * 2.2); o.scale.setScalar(.034); o.updateMatrix(); balls.setMatrixAt(i, o.matrix); } balls.frustumCulled = false; scene.add(balls);
+}
+const machine = new T.Group(), lamp = mesh(G.s, bas(0x3d4a45), 0, 1.35, .28, .07);
+machine.add(mesh(G.b, lam(0x23312c), 0, .75, 0, .6, .9, .5), mesh(G.b, lam(0xdcf03c), 0, 1.24, 0, .66, .1, .56), mesh(G.c, lam(0x111111), 0, 1, .3, .1, .25, .1), lamp); machine.children[2].rotation.x = Math.PI / 2;
+for (const s of [-1, 1]) { const w = mesh(G.c, lam(0x111111), s * .34, .2, 0, .2, .08, .2); w.rotation.z = Math.PI / 2; machine.add(w); } machine.position.set(0, 0, MACH.z - .4); scene.add(machine);
+
+/* ---------- raquette (axe du manche -z, normale du tamis x) ---------- */
+function makeRacket(frame, ghost) {
+  const g = new T.Group(), o = ghost ? { transparent: true, opacity: .6, depthWrite: false } : {}, m = lam(frame, o), hm = lam(ghost ? frame : 0x222222, o);
+  const handle = mesh(G.c, hm, 0, 0, -.02, .016, .22, .016); handle.rotation.x = Math.PI / 2; g.add(handle);
+  if (!ghost) { for (let i = 0; i < 7; i++) { const t = mesh(G.c, lam(0xfffaf0), 0, 0, .07 - i * .028, .0172, .004, .0172); t.rotation.x = Math.PI / 2 + .25; g.add(t); } const b = mesh(G.c, m, 0, 0, .093, .02, .014, .02); b.rotation.x = Math.PI / 2; g.add(b); const t = mesh(G.b, lam(0xfffaf0), 0, 0, -.31, .014, .13, .02); g.add(t); }
+  for (const s of [-1, 1]) { const a = V(0, 0, -.12), b = V(0, s * .075, -.33), q = mesh(G.c, m, 0, 0, 0, .009, a.distanceTo(b), .009); q.position.copy(a).lerp(b, .5); q.quaternion.setFromUnitVectors(V(0, 1, 0), b.sub(a).normalize()); g.add(q); }
+  const hoop = new T.Mesh(new T.TorusGeometry(1, .075, 8, 40).rotateY(Math.PI / 2), m); hoop.scale.set(.13, .13, .165); hoop.position.z = -REACH; g.add(hoop);
+  if (!ghost) { const w = new T.Mesh(new T.TorusGeometry(1, .08, 8, 16, 1.1).rotateY(Math.PI / 2), lam(0xfffaf0)); w.scale.copy(hoop.scale).multiplyScalar(1.004); w.position.copy(hoop.position); w.rotation.x = 1; g.add(w); }
+  const P = []; for (let i = -5; i <= 5; i++) { const y = i / 6, r = Math.sqrt(1 - y * y); P.push(0, y * .13, -REACH - r * .165, 0, y * .13, -REACH + r * .165, 0, -r * .13, -REACH + y * .165, 0, r * .13, -REACH + y * .165); }
+  g.add(new T.LineSegments(new T.BufferGeometry().setAttribute('position', new T.Float32BufferAttribute(P, 3)), new T.LineBasicMaterial({ color: ghost ? frame : 0xfffaf0, transparent: true, opacity: ghost ? .5 : .9 })));
+  g.userData.m = m; g.traverse(q => { q.castShadow = !ghost && q.isMesh; }); return g;
+}
+const mat = new T.Matrix4();
+function setRacket(r, id, u, k, side, origin, p = pose(id, u, k, side)) {
+  const z = p.dir.clone().negate(), x = faceNormal(id, u, k, side, p.dir), y = z.clone().cross(x); r.quaternion.setFromRotationMatrix(mat.makeBasis(x, y, z)); r.position.copy(p.hand).add(origin); return p;
+}
+const racket = makeRacket(0xe8412f), ghost = makeRacket(0x1f6feb, true), coachRacket = makeRacket(0xe8412f); scene.add(ghost); ghost.visible = false;
+
+/* ---------- joueur modèle ---------- */
+const man = new T.Group(); scene.add(man);
+const skin = lam(CO.peau), shirt = lam(0xfffaf0), short = lam(0x1d3f6e), accent = lam(0xf0b93a), dark = lam(CO.cheveux);
+G.t = new T.CylinderGeometry(.74, 1, 1, 14); // membre affiné vers l'extrémité
+const limb = (m, r) => { const q = mesh(G.t, m, 0, 0, 0, r, 1, r); man.add(q); return q; }, joint = (m, r) => { const q = mesh(G.s, m, 0, 0, 0, r); man.add(q); return q; };
+const B = { torso: new T.Group(), head: new T.Group(), hip: joint(short, .16), arms: [0, 1].map(() => [limb(skin, .046), limb(skin, .039), joint(shirt, .062), joint(skin, .037), joint(skin, .042)]), legs: [0, 1].map(() => [limb(skin, .076), limb(skin, .058), joint(skin, .057), new T.Group()]) };
+B.arms.forEach(a => { a[0].add(mesh(G.t, shirt, 0, -.22, 0, 1.42, .58, 1.42), mesh(G.c, accent, 0, .05, 0, 1.3, .06, 1.3)); }); B.arms[0][1].add(mesh(G.c, accent, 0, .34, 0, .92, .16, .92));
+B.legs.forEach(l => { l[0].add(mesh(G.t, short, 0, -.18, 0, 1.42, .64, 1.42)); l[1].add(mesh(G.c, shirt, 0, .36, 0, .9, .22, .9)); l[3].add(mesh(G.s, shirt, 0, .0, 0, .055, .05, .135), mesh(G.b, accent, 0, -.045, 0, .1, .025, .25)); });
+{ const q = new T.LatheGeometry([[.001, -.2], [.135, -.19], [.128, -.06], [.15, .08], [.182, .22], [.176, .3], [.1, .365], [.052, .4], [.001, .41]].map(a => new T.Vector2(...a)), 22); const t = mesh(q, shirt, 0, 0, 0, 1, 1, .68); B.torso.add(t, mesh(G.t, skin, 0, .4, 0, .048, .12, .048), mesh(G.b, accent, 0, .2, -.128, .2, .035, .012), mesh(G.b, accent, 0, .2, .128, .2, .035, .012)); }
+if (CO.visage) { // crâne peint : cheveux ras derrière, barbe sur les joues, peau ailleurs, pour prolonger la photo
+  const g = new T.SphereGeometry(1, 64, 48), P = g.attributes.position, c = [], a = new T.Color(CO.peau), h = new T.Color(CO.cheveux), q = new T.Color(), sm = T.MathUtils.smoothstep;
+  for (let i = 0; i < P.count; i++) { const y = P.getY(i), z = P.getZ(i), hair = Math.max(sm(z, -.5, -.32) * sm(y, -.02, .1), sm(z, .12, .3) * sm(y, -.62, -.45)) * (1 - .35 * sm(y, .8, .97)), beard = sm(-y, .18, .42) * (1 - sm(z, .1, .3)) * .72; q.copy(a).lerp(h, Math.max(hair, beard)); c.push(q.r, q.g, q.b); }
+  g.setAttribute('color', new T.Float32BufferAttribute(c, 3)); B.head.add(mesh(g, lam(0xffffff, { vertexColors: true }), 0, 0, 0, .0935, .1235, .107), mesh(G.c, skin, 0, -.125, .02, .046, .1, .046));
+} else B.head.add(mesh(G.s, skin, 0, 0, 0, .092, .122, .105), mesh(G.s, dark, 0, .016, .022, .097, .115, .1));
+for (const q of [-1, 1]) B.head.add(mesh(G.s, skin, q * .094, -.005, .01, .014, .028, .02));
+if (CO.casquette) B.head.add(mesh(G.s, shirt, 0, .056, .006, .101, .084, .113), mesh(G.b, shirt, 0, .068, -.14, .13, .012, .1)); else if (!CO.visage) B.head.add(mesh(G.s, dark, 0, .05, .012, .098, .085, .1));
+const mouth = mesh(G.s, lam(0x7a2f2a), 0, -.058, -.09, .022, .005, .008);
+if (CO.visage) { // photo projetée de face sur l'avant de la tête
+  const g = new T.SphereGeometry(1, 48, 36), P = g.attributes.position, U = g.attributes.uv, I = []; for (let i = 0; i < P.count; i++) U.setXY(i, .5 - P.getX(i) / 2, .5 + P.getY(i) / 2);
+  const ix = g.index.array; for (let i = 0; i < ix.length; i += 3) if (Math.max(P.getZ(ix[i]), P.getZ(ix[i + 1]), P.getZ(ix[i + 2])) < 0) I.push(ix[i], ix[i + 1], ix[i + 2]); g.setIndex(I);
+  const tx = new T.TextureLoader().load(CO.visage); tx.colorSpace = T.SRGBColorSpace; tx.anisotropy = 8; const f = mesh(g, lam(0xffffff, { map: tx, transparent: true, emissive: 0x2a2420 }), 0, 0, -.001, .0945, .1245, .108); f.renderOrder = 1; B.head.add(f); B.head.scale.set(1.12 * (CO.largeur || 1), 1.12, 1.12);
+} else B.head.add(mouth, mesh(G.s, skin, 0, -.02, -.105, .014, .02, .02), ...[-1, 1].flatMap(q => [mesh(G.s, bas(0xffffff), q * .036, .014, -.089, .017, .013, .012), mesh(G.s, bas(0x241812), q * .035, .014, -.1, .008, .009, .005), mesh(G.b, dark, q * .037, .038, -.096, .032, .007, .01)])); man.add(B.torso, B.head, coachRacket); B.legs.forEach(l => man.add(l[3]));
+man.traverse(q => { if (q.isMesh) q.castShadow = q.receiveShadow = true; });
+const up = V(0, 1, 0), bone = (m, a, b) => { const d = b.clone().sub(a), l = d.length(); m.position.copy(a).lerp(b, .5); m.scale.y = l; m.quaternion.setFromUnitVectors(up, d.divideScalar(l || 1)); };
+function ik(a, b, l, pole) { const d = b.clone().sub(a), D = d.length(), h = Math.sqrt(Math.max(0, l * l - D * D / 4)); d.normalize(); const p = pole.clone().addScaledVector(d, -pole.dot(d)).normalize(); return a.clone().lerp(b, .5).addScaledVector(p, h); }
+// décalage d'une faute rejouée : [x, y, z, instant]
+function eo(e, u, side) { const w = Math.exp(-(((u - (e[3] ?? .68)) / .16) ** 2)); return V(e[0] * side * w, e[1] * w, e[2] * w); }
+function poseMan(id, u, side, err) {
+  const p = pose(id, u, 1, side); if (err) for (const q of [p.hand, p.center, ...(id === 'rv2' ? [p.off] : [])]) q.add(eo(err, u, side));
+  const dip = .07 * Math.min(1, Math.abs(p.turn)) * (u < .62 ? 1 : .3), hip = V(0, .93 - dip, .06), tw = p.turn;
+  B.hip.position.copy(hip); B.hip.scale.set(.16, .13, .13); B.hip.rotation.y = tw * .5; B.torso.position.set(0, 1.1 - dip, .04); B.torso.rotation.set(-.08, tw, 0, 'YXZ'); B.head.position.set(0, (CO.visage ? 1.66 : 1.62) - dip, 0); B.head.rotation.set(id === 'sv' && u > .2 && u < .68 ? .6 : 0, tw * .15, 0);
+  [side, -side].forEach((s, i) => { // bras de frappe, puis l'autre
+    const hi = id === 'sv' && (i ? u > .15 && u < .6 : u > .3 && u < .75) ? .06 : 0, sh = V(s * .21 * Math.cos(tw), 1.4 - dip + hi, .03 - s * .21 * Math.sin(tw)), h = i ? p.off : p.hand, e = ik(sh, h, .3, V(s * .7, id === 'sv' && !i ? .1 : -1, .45)), a = B.arms[i];
+    bone(a[0], sh, e); bone(a[1], e, h); a[2].position.copy(sh); a[3].position.copy(e); a[4].position.copy(h);
+  });
+  [1, -1].forEach((s, i) => { const f = V(s * .24 * Math.cos(tw * .55), .06, .1 - s * .24 * Math.sin(tw * .55)), a = V(s * .1 * Math.cos(tw * .5), hip.y - .05, .06 - s * .1 * Math.sin(tw * .5)), k = ik(a, f.clone().setY(.1), .43, V(-Math.sin(tw * .5) * .4 + s * .15, 0, -1)), l = B.legs[i]; bone(l[0], a, k); bone(l[1], k, f.clone().setY(.1)); l[2].position.copy(k); l[3].position.copy(f).add(V(0, 0, -.04)); l[3].rotation.y = tw * .5; });
+  setRacket(coachRacket, id, u, 1, side, V(), p); return p;
+}
+
+/* ---------- traces : ton geste et le geste de référence ---------- */
+// sillage de la raquette, dessiné autour du joueur modèle
+const RB = 60, ribG = new T.BufferGeometry(), ribP = new Float32Array(RB * 6), ribbon = new T.Mesh(ribG, bas(0xffffff, { side: T.DoubleSide, transparent: true, opacity: .42, depthWrite: false })); { const I = []; for (let i = 0; i < RB - 1; i++) { const a = i * 2; I.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); } ribG.setAttribute('position', new T.BufferAttribute(ribP, 3)); ribG.setIndex(I); } ribbon.frustumCulled = false; man.add(ribbon);
+function setRibbon(id, u0, u1, side, col, err) { ribbon.visible = u1 - u0 > .01; if (!ribbon.visible) return; for (let i = 0; i < RB; i++) { const u = lerp(u0, u1, i / (RB - 1)), p = pose(id, u, 1, side); if (err) p.center.add(eo(err, u, side)); const q = .15 * (.25 + .75 * i / RB); p.center.clone().addScaledVector(p.dir, q).toArray(ribP, i * 6); p.center.addScaledVector(p.dir, -q).toArray(ribP, i * 6 + 3); } ribG.attributes.position.needsUpdate = true; ribbon.material.color.setHex(col); }
+const spot = new T.Mesh(new T.RingGeometry(.86, 1, 48), bas(0xffffff, { depthTest: false, transparent: true, fog: false })); spot.renderOrder = 8; spot.visible = false; scene.add(spot);
+const demoGhost = makeRacket(0x1f6feb, true); demoGhost.visible = false; man.add(demoGhost); const dball = mesh(G.s, lam(0xdcf03c, { emissive: 0x4a5200 }), 0, 0, 0, .036); dball.castShadow = true; man.add(dball);
+const dots = (color, n, r) => { const m = new T.InstancedMesh(G.s, bas(color), n); m.frustumCulled = false; m.count = 0; m.userData.r = r; scene.add(m); return m; }, refDots = dots(0x1f6feb, 44, .009), myDots = dots(0xffb000, 60, .013), dO = new T.Object3D();
+function setDots(m, pts) { m.count = Math.min(pts.length, m.instanceMatrix.count); for (let i = 0; i < m.count; i++) { dO.position.copy(pts[i]); dO.scale.setScalar(m.userData.r); dO.updateMatrix(); m.setMatrixAt(i, dO.matrix); } m.instanceMatrix.needsUpdate = true; }
+
+/* ---------- panneaux ---------- */
+const F = (s, w = 700) => `${w} ${s}px Rubik,system-ui,sans-serif`;
+function board(w, h, mw) { const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const tex = new T.CanvasTexture(cv); tex.colorSpace = T.SRGBColorSpace; tex.anisotropy = 4; const m = new T.Mesh(new T.PlaneGeometry(mw, mw * h / w), bas(0xffffff, { map: tex, transparent: true, fog: false })); m.visible = false; scene.add(m); return { m, w, h, c: cv.getContext('2d'), tex, btns: [] }; }
+const ui = board(1100, 1000, 1.75), fb = board(900, 900, 1.35); ui.m.position.set(0, 1.45, -2);
+function bg(b) { b.c.clearRect(0, 0, b.w, b.h); b.c.fillStyle = '#12382f'; b.c.beginPath(); b.c.roundRect(0, 0, b.w, b.h, 36); b.c.fill(); b.c.textBaseline = 'middle'; b.c.textAlign = 'left'; b.btns = []; }
+function text(b, s, x, y, size, col = '#fffaf0', weight = 500, max = 0) { const c = b.c; c.font = F(size, weight); c.fillStyle = col; if (!max) { c.fillText(s, x, y); return y; } let l = ''; for (const w of s.split(' ')) { if (c.measureText(l + w).width > max && l) { c.fillText(l, x, y); y += size * 1.25; l = ''; } l += w + ' '; } c.fillText(l, x, y); return y; }
+function btn(b, s, x, y, w, h, on, cb, main) { const c = b.c, i = b.btns.length, hov = b.hover === i; c.fillStyle = main ? '#dcf03c' : on ? '#fffaf0' : hov ? '#3a7463' : '#245346'; c.beginPath(); c.roundRect(x, y, w, h, 18); c.fill(); if (hov) { c.strokeStyle = '#fff'; c.lineWidth = 6; c.stroke(); } c.font = F(main ? 44 : 36, on || main ? 700 : 500); c.fillStyle = on || main ? '#12382f' : '#fffaf0'; c.textAlign = 'center'; c.fillText(s, x + w / 2, y + h / 2 + 2); c.textAlign = 'left'; b.btns.push({ x, y, w, h, cb, s }); }
+
+/* ---------- état ---------- */
+const O = { coup: 'cd', main: 1, revers: 'rv2', exo: 'lecon', vit: .5, voix: 1 }, REC = {}, ROLL = {};
+try { const s = JSON.parse(localStorage.getItem('mon-coach') || localStorage.getItem('geste-juste') || '{}'); Object.assign(O, s.O); Object.assign(REC, s.REC); Object.assign(ROLL, s.ROLL); } catch (e) {}
+const save = () => { try { localStorage.setItem('mon-coach', JSON.stringify({ O, REC, ROLL })); } catch (e) {} };
+const id = () => O.coup === 'rv' ? O.revers : O.coup, NAME = { cd: 'Coup droit', rv1: 'Revers à une main', rv2: 'Revers à deux mains', sv: 'Service' };
+const S = { mode: 'vue', u: 0, H: 1.65, k: 1, anchor: V(), n: 0, results: [], wait: 0, gs: .35, sync: [], syncBest: 0 };
+const blob = mesh(new T.CircleGeometry(1, 20).rotateX(-Math.PI / 2), bas(0x5a1f0c, { transparent: true, opacity: .45, depthWrite: false }), 0, .012, 0, .05); blob.visible = false; scene.add(blob);
+let now = 0; const head = V(0, 1.65, 0), ball = { m: mesh(G.s, lam(0xdcf03c, { emissive: 0x4a5200 }), 0, 0, 0, .034), on: false }; scene.add(ball.m); ball.m.visible = false;
+
+function drawMenu() {
+  bg(ui); text(ui, 'Mon coach', 50, 74, 68, '#fffaf0', 900);
+  const rows = [['Coup', 'coup', [['cd', 'Coup droit'], ['rv', 'Revers'], ['sv', 'Service']]], ['Main', 'main', [[1, 'Droite'], [-1, 'Gauche']]], ['Revers', 'revers', [['rv2', 'À deux mains'], ['rv1', 'À une main']]], ['Exercice', 'exo', [['lecon', 'Leçon audio'], ['guide', 'Suivre'], ['balles', 'Balles']]], ['Balles', 'vit', [[.5, 'Lentes'], [.75, 'Moyennes'], [1, 'Réelles']]]];
+  rows.forEach(([l, key, opts], r) => { const y = 140 + r * 112; text(ui, l, 50, y + 44, 34); const w = 810 / opts.length; opts.forEach(([v, s], i) => btn(ui, s, 245 + i * w, y, w - 12, 88, O[key] === v, () => { O[key] = v; save(); drawMenu(); })); });
+  btn(ui, 'Commencer', 50, 722, 600, 116, false, start, true); btn(ui, 'Aperçu de l\'exercice', 670, 722, 380, 116, false, () => openCours('apercu'));
+  btn(ui, 'Régler ma prise', 50, 856, 320, 80, false, calib); btn(ui, O.voix ? 'Voix : oui' : 'Voix : non', 390, 856, 320, 80, false, () => { O.voix = 1 - O.voix; save(); drawMenu(); }); btn(ui, 'Quitter la VR', 730, 856, 320, 80, false, () => renderer.xr.getSession()?.end());
+  text(ui, REC[id()] ? `Meilleure série en ${NAME[id()].toLowerCase()} : ${REC[id()]}/100` : 'A, B, X ou Y : revenir ici à tout moment', 50, 968, 28, '#c9dcd2'); ui.tex.needsUpdate = true; ui.redraw = drawMenu;
+}
+const rk = () => id() + O.main;
+function menu() { S.mode = 'menu'; hush(); hideDemo(); ball.on = false; S.drill = 0; K.D = null; fb.m.visible = ghost.visible = false; refDots.count = myDots.count = 0; man.visible = true; man.position.set(-1.6, 0, -2.3); ui.m.visible = true; drawMenu(); }
+function measure() { S.H = clamp(head.y, 1.1, 2.1); S.k = S.H / 1.65; S.anchor.set(head.x, 0, head.z); }
+function calib(auto) { S.auto = auto === true; measure(); S.mode = 'calib'; ui.m.visible = false; ghost.visible = true; setRacket(ghost, id(), .68, S.k, O.main, S.anchor); man.visible = false; showFb('Règle ta prise', ['Place ta raquette comme la raquette bleue, au point d\'impact.', 'Tamis bien face au filet, tenue comme sur un vrai court.', 'Appuie sur la gâchette de ta main de frappe.']); }
+function doCalib(h) {
+  const q = h.grip.getWorldQuaternion(new T.Quaternion()), a = V(0, 0, -1).applyQuaternion(q), n = V(0, 0, -1).addScaledVector(a, a.z).normalize().applyQuaternion(q.invert());
+  ROLL[rk()] = Math.atan2(n.y, n.x); save(); snd.ding(); h.pulse(.8, 120); S.auto ? start() : menu();
+}
+function start() {
+  audio(); hush(); if (O.exo === 'lecon') return openCours('lecon'); hideDemo(); fb.btns = [];
+  measure(); if (ROLL[rk()] === undefined) return calib(true); audio(); ui.m.visible = false; S.results = []; S.n = 0; S.u = 0; S.wait = 3; S.pend = null; S.hist = []; ball.on = false;
+  setDots(refDots, Array.from({ length: 44 }, (_, i) => pose(id(), .3 + i / 43 * .7, S.k, O.main).center.add(S.anchor)).filter(q => q.distanceTo(head) > .42)); myDots.count = 0;
+  if (O.exo === 'guide') { S.mode = 'guide'; S.gs = .35; S.sync = []; S.near = []; ghost.visible = man.visible = true; man.position.set(-sideX() * 1.7, 0, -2.6); man.rotation.y = 0; say('ap-guide'); phaseFb(); }
+  else { S.mode = 'balles'; ghost.visible = false; coachSpot(); Object.assign(K, { D: null, count: {}, prev: -1 }); preload(); talk([O.coup === 'sv' ? 'k-debut-sv' : 'k-debut']); S.wait = 6; showFb(NAME[id()], O.coup === 'sv' ? ['Serre la gâchette de l\'autre main : une balle apparaît.', 'Lance-la vers le haut et relâche, puis frappe.', CFG.serie + ' services à noter.'] : ['Prépare-toi dès que le voyant de la machine s\'allume.', 'Gâchette : couper le coach et envoyer la balle suivante.', CFG.serie + ' balles à noter.']); }
+  placeFb();
+}
+const sideX = () => (O.coup === 'rv' ? -1 : 1) * O.main; // côté où passe la balle
+function placeFb() { fb.m.position.set(-sideX() * 2.15 + S.anchor.x, 1.45, S.anchor.z - 1.75); if (S.mode === 'guide') fb.m.position.set(sideX() * 1.6 + S.anchor.x, 1.45, S.anchor.z - 2.1); fb.m.lookAt(S.anchor.x, 1.5, S.anchor.z); fb.m.visible = true; }
+function showFb(title, lines) { bg(fb); text(fb, title, 50, 90, 64, '#dcf03c', 900); let y = 210; for (const l of lines) y = text(fb, l, 50, y, 44, '#fffaf0', 500, 800) + 90; fb.tex.needsUpdate = true; placeFb(); }
+
+/* ---------- suivre le geste ---------- */
+function phaseIdx(u) { const K = MOVES[id()].keys; let i = 0; while (i < K.length - 1 && u > (K[i][0] + K[i + 1][0]) / 2) i++; return i; }
+function phaseFb() {
+  const i = S.pi = phaseIdx(S.u), [n, t] = MOVES[id()].phases[i]; bg(fb); text(fb, n, 50, 90, 72, '#dcf03c', 900); text(fb, t, 50, 200, 46, '#fffaf0', 500, 800);
+  text(fb, 'Synchronisation', 50, 560, 40); text(fb, S.sync.length ? S.sync[S.sync.length - 1] + ' %' : 'Colle à la raquette bleue', 50, 650, S.sync.length ? 110 : 50, '#fffaf0', 900);
+  text(fb, `Vitesse du geste ${Math.round(S.gs * 100)} %. Elle monte quand tu dépasses 75 %.`, 50, 780, 36, '#c9dcd2', 500, 800); fb.tex.needsUpdate = true;
+}
+function guide(dt) {
+  const M = MOVES[id()]; if (S.wait > 0) S.wait -= dt; else S.u += dt * S.gs / M.dur; const u = clamp(S.u, 0, 1), p = setRacket(ghost, id(), u, S.k, O.main, S.anchor); poseMan(id(), u, O.main); setRibbon(id(), Math.max(0, u - .22), u, O.main, 0xffffff);
+  const c = p.center.add(S.anchor); S.near.push([now, c, p.hand.clone().add(S.anchor)]); while (now - S.near[0][0] > .35) S.near.shift();
+  if (R.ok) { let d = 9; for (const [, a, b] of S.near) d = Math.min(d, (a.distanceTo(R.c) + b.distanceTo(R.hand)) / 2); (S.ds ||= []).push(d); ghost.userData.m.color.setHex(d < .14 ? 0x2fb45a : d < .28 ? 0xffb000 : 0x1f6feb); }
+  const cb = pose(id(), .68, S.k, O.main).center.add(S.anchor); ball.m.visible = S.u < .68; ball.m.position.copy(cb);
+  if (S.lu < .68 && S.u >= .68) { snd.hit(.4); if (S.ds?.at(-1) < .2) hands.forEach(h => h.side === hitSide() && h.pulse(.7, 60)); } S.lu = S.u;
+  if (phaseIdx(u) !== S.pi) phaseFb();
+  if (S.u > 1.02) { const ds = S.ds || [9], m = ds.reduce((a, b) => a + b, 0) / ds.length, sc = Math.round(clamp(118 - m * 180, 0, 100)); S.sync.push(sc); if (sc >= 75) { S.gs = Math.min(1, S.gs + .1); snd.ding(); } else if (S.drill) {} else if (sc < 45) S.gs = Math.max(.25, S.gs - .05); S.ds = []; S.near = []; S.u = S.lu = 0; S.wait = .8; if (S.drill && --S.drill === 0) return endDrill(); phaseFb(); }
+}
+
+/* ---------- mains et raquette ---------- */
+const hitSide = () => O.main === 1 ? 'right' : 'left';
+const ray = new T.Raycaster();
+const hands = [0, 1].map(i => {
+  const ctl = renderer.xr.getController(i), grip = renderer.xr.getControllerGrip(i); rig.add(ctl, grip);
+  const h = { ctl, grip, side: '', src: null, hist: [], btnWas: true, pulse(s, ms) { try { h.src?.gamepad?.hapticActuators?.[0]?.pulse(s, ms); } catch (e) {} } };
+  h.laser = new T.Line(new T.BufferGeometry().setFromPoints([V(), V(0, 0, -1)]), new T.LineBasicMaterial({ color: 0xffffff })); h.laser.visible = false; ctl.add(h.laser);
+  h.mitt = mesh(G.s, skin, 0, 0, 0, .035, .035, .05); grip.add(h.mitt);
+  ctl.addEventListener('connected', e => { h.src = e.data; h.side = e.data.handedness; }); ctl.addEventListener('disconnected', () => { h.src = null; h.side = ''; });
+  ctl.addEventListener('selectstart', () => { if (pointing()) { const b = pick(h); if (b) { snd.tick(); b.cb(); } } else if (S.mode === 'calib' && h.side === hitSide()) doCalib(h); else if (S.mode === 'balles' && h.side === hitSide() && O.coup !== 'sv' && !ball.on && !S.pend && !S.end) { hush(); S.wait = Math.min(S.wait, 1.2); } else if (S.mode === 'balles' && O.coup === 'sv' && h.side !== hitSide() && !ball.on && !S.pend) { h.toss = true; hush(); K.D = null; hideDemo(); } });
+  ctl.addEventListener('selectend', () => { if (h.toss) { h.toss = false; const a = h.hist, n = a.length; if (n > 4) toss(a[n - 1].p, a[n - 1].p.clone().sub(a[n - 5].p).divideScalar(a[n - 1].t - a[n - 5].t)); } });
+  return h;
+});
+function pick(h) { ray.ray.origin.setFromMatrixPosition(h.ctl.matrixWorld); ray.ray.direction.set(0, 0, -1).transformDirection(h.ctl.matrixWorld); h.dist = undefined; h.b = null; h.hi = -1; for (const b of [ui, fb]) { if (!b.m.visible || !b.btns.length) continue; const x = ray.intersectObject(b.m)[0]; if (!x || x.distance > (h.dist ?? 99)) continue; const px = x.uv.x * b.w, py = (1 - x.uv.y) * b.h; h.dist = x.distance; h.b = b; h.hi = b.btns.findIndex(q => px > q.x && px < q.x + q.w && py > q.y && py < q.y + q.h); } return h.b?.btns[h.hi]; }
+const pointing = () => ui.m.visible || S.mode === 'cours';
+const R = { ok: false, c: V(), hand: V(), n: V(1), q: new T.Quaternion(), v: V(), hist: [] }; let fake = null;
+function readRacket() {
+  const h = hands.find(h => h.side === hitSide()); R.ok = false;
+  if (fake) { R.hand.copy(fake.hand); R.q.copy(fake.q); R.ok = true; }
+  else if (h?.src) { if (racket.parent !== h.grip) h.grip.add(racket); racket.rotation.z = ROLL[rk()] ?? (O.coup === 'sv' ? O.main * .8 : 0); racket.updateWorldMatrix(true, false); racket.getWorldPosition(R.hand); racket.getWorldQuaternion(R.q); R.ok = true; racket.visible = !pointing(); h.mitt.visible = true; }
+  if (!R.ok) return; R.c.set(0, 0, -REACH).applyQuaternion(R.q).add(R.hand); R.n.set(1, 0, 0).applyQuaternion(R.q); if (R.n.z > 0) R.n.negate();
+  R.hist.push({ t: now, c: R.c.clone(), hand: R.hand.clone(), q: R.q.clone(), n: R.n.clone(), head: head.clone() }); while (R.hist.length > 2 && now - R.hist[0].t > 5) R.hist.shift();
+  const n = R.hist.length, a = R.hist[Math.max(0, n - 4)], b = R.hist[n - 1]; R.v.copy(b.c).sub(a.c).divideScalar(Math.max(.001, b.t - a.t)); b.sp = R.v.length();
+}
+
+/* ---------- balles ---------- */
+const GR = 9.81;
+function feed() {
+  const ref = pose(id(), .68, S.k, O.main).center, C = V(head.x + ref.x + (Math.random() - .5) * .16 * O.vit, .57 * S.H, head.z + ref.z), D = C.z - MACH.z;
+  const vy2 = Math.sqrt(2 * GR * (C.y + .08)), t2 = (vy2 + Math.sqrt(2 * GR * .08)) / GR, vy1 = vy2 / .75, T1 = (vy1 + Math.sqrt(vy1 * vy1 - 2 * GR * MACH.y)) / GR, f = t2 * .7 + T1, v1 = D / f, dx = (C.x - MACH.x) / f;
+  Object.assign(ball, { on: true, kind: 'feed', p: MACH.clone(), v: V(dx, GR * T1 - vy1, v1), ts: O.vit, spin: 0, t0: now, tb: now + T1 / O.vit, tc: now + (T1 + t2) / O.vit, hit: false, near: { d: 9 }, trail: 0 }); snd.pop(); lamp.material.color.setHex(0x3d4a45);
+}
+function toss(p, v) { Object.assign(ball, { on: true, kind: 'toss', p: p.clone(), v: v.clone(), ts: O.vit, spin: 0, t0: now, apex: p.clone(), hit: false, near: { d: 9 } }); }
+function fly(b, dt) { // renvoie vrai au rebond
+  const h = dt * b.ts, a = V(0, -GR, 0); if (b.hit) { const s = b.v.length(); a.addScaledVector(b.v, -.0195 * s); a.y -= b.spin * s * .016; }
+  b.p.addScaledVector(b.v, h).addScaledVector(a, h * h / 2); b.v.addScaledVector(a, h); if (b.p.y > .034 || b.v.y > 0) return false; b.p.y = .034; b.v.y *= -.75; b.v.x *= .7; b.v.z *= .7; return true;
+}
+function outcome(p, v, spin) { // où retombe la balle
+  const b = { p: p.clone(), v: v.clone(), ts: 1, spin, hit: true }; for (let i = 0; i < 900; i++) { const z = b.p.z; const r = fly(b, .008); if (z > NET && b.p.z <= NET && b.p.y < .98) return 'dans le filet'; if (r) { const far = O.coup === 'sv' ? NET - SVC : FAR; if (b.p.z > NET) return 'trop courte'; if (Math.abs(b.p.x) > 4.2) return 'dehors, sur le côté'; return b.p.z < far - .05 ? 'trop longue' : O.coup === 'sv' ? 'dans le carré' : 'dans le court'; } } return 'trop longue';
+}
+const inv = (q, o, p) => p.clone().sub(o).applyQuaternion(q.clone().invert());
+function tryHit(prevB) {
+  const n = R.hist.length; if (n < 5 || ball.hit) return; const A = R.hist[n - 2], C = R.hist[n - 1], d = R.c.distanceTo(ball.p); if (d < ball.near.d) ball.near = { d, r: R.c.clone(), b: ball.p.clone() };
+  const a = inv(A.q, A.hand, prevB), b = inv(C.q, C.hand, ball.p); let u = 1; if (a.x * b.x > 0) { if (Math.abs(b.x) > .04) return; } else u = Math.abs(a.x) / (Math.abs(a.x) + Math.abs(b.x) || 1);
+  const y = lerp(a.y, b.y, u), z = lerp(a.z, b.z, u) + REACH; if ((y / CFG.sweet[0]) ** 2 + (z / CFG.sweet[1]) ** 2 > 1) return;
+  const nn = A.n.clone().lerp(C.n, u).normalize(), vb = ball.v.clone().multiplyScalar(ball.ts), rel = vb.clone().sub(R.v), k = rel.dot(nn); if (Math.abs(k) < .5) return;
+  const P = prevB.clone().lerp(ball.p, u), tan = R.v.clone().addScaledVector(nn, -R.v.dot(nn)), out = vb.addScaledVector(nn, -(1 + CFG.restitution) * k).addScaledVector(rel.clone().addScaledVector(nn, -k), O.coup === 'sv' ? -.2 : -.6) /* entraînement par le cordage */, spin = clamp(tan.y, -8, O.coup === 'sv' ? 5 : 12);
+  Object.assign(ball, { hit: true, ts: 1, v: out, spin }); ball.p.copy(P).addScaledVector(out, .012); const sp = R.v.length(); snd.hit(clamp(sp / 14, .25, 1)); hands.forEach(h => h.side === hitSide() && h.pulse(clamp(.35 + sp / 25, 0, 1), 55));
+  S.pend = { t: now, u, i: C, P, n: nn, v: R.v.clone(), sp, out: outcome(ball.p, out, spin), off: Math.hypot(y / CFG.sweet[0], z / CFG.sweet[1]), tb: ball.tb, tc: ball.tc, t0: ball.t0, apex: ball.apex, kind: ball.kind };
+}
+
+/* ---------- analyse du geste ---------- */
+const band = (v, [lo, hi], fall) => clamp(v < lo ? 100 - (lo - v) / fall * 100 : v > hi ? 100 - (v - hi) / fall * 100 : 100, 0, 100), cm = v => Math.round(v * 100) + ' cm', deg = r => r * 180 / Math.PI;
+function analyse(c) {
+  const g = GOAL[id()], H = R.hist, pre = H.filter(s => s.t <= c.t && s.t >= Math.max(c.t0 - .3, O.coup === 'sv' ? c.t - 1.2 : 0)), post = H.filter(s => s.t > c.t), hd = c.i.head, s = O.main, out = [], front = hd.z - c.P.z, tilt = deg(Math.asin(clamp(c.n.y, -1, 1)));
+  const X = { front, tilt }, pk = Math.max(...pre.filter(q => q.t > c.t - .25).map(q => q.sp || 0), 0); X.frein = pk > 7 && c.sp < pk * .7;
+  const add = (k, sc, val, tip, a) => out.push({ k, s: Math.round(sc), val, tip, a });
+  const near = H.filter(q => Math.abs(q.t - c.t) < .05), a = near[0], b = near.at(-1), dv = b.c.clone().sub(a.c), climb = deg(Math.atan2(dv.y, Math.hypot(dv.x, dv.z)));
+  if (O.coup === 'sv') {
+    const ap = c.apex.y - S.H, w = band(ap, [.7 * S.k, 1.35 * S.k], .4); add('Lancer', w, cm(Math.max(0, ap)) + ' au-dessus des yeux', ap < .7 * S.k ? 'Lance la balle plus haut, bras tendu, pour avoir le temps d\'armer.' : 'Lance un peu moins haut : la balle doit presque s\'arrêter quand tu frappes.', ap < .7 * S.k ? 'c-lancer' : 'c-lancer2');
+    X.ap = ap; const low = Math.min(9, ...pre.filter(q => q.c.z > q.head.z + .05).map(q => q.c.y)), dr = low - S.H; add('Boucle dans le dos', band(-dr, [.2, 2], .4), low === 9 ? 'absente' : dr < 0 ? cm(-dr) + ' sous les yeux' : cm(dr) + ' trop haut', 'Laisse tomber la tête de raquette dans ton dos avant de monter vers la balle.', 'c-boucle');
+    X.low = low; const hi = X.hi = c.P.y - S.H, x = Math.min(band(hi, [.58 * S.k, 2], .35), band(front, g.impact, .35)); add('Point d\'impact', x, cm(hi) + ' de haut, ' + cm(front) + ' devant', hi < .58 * S.k ? 'Frappe plus haut : va chercher la balle bras tendu.' : front < g.impact[0] ? 'Lance la balle plus devant toi, dans le court.' : 'Lance la balle un peu moins loin devant.', hi < .58 * S.k ? 'c-haut' : front < g.impact[0] ? 'c-devant' : 'c-devant2');
+    add('Tamis', band(tilt, g.tamis, 18), tilt > 0 ? 'ouvert de ' + Math.round(tilt) + '°' : 'fermé de ' + Math.round(-tilt) + '°', tilt > g.tamis[1] ? 'Le tamis regarde le ciel : monte plus et ferme le poignet à l\'impact.' : 'Tu rabats trop tôt : garde le bras haut plus longtemps.', tilt > g.tamis[1] ? 'c-ouvert' : 'c-ferme');
+    const f = Math.max(0, ...post.map(q => Math.min(band((q.head.x - q.hand.x) * s, [.05, 2], .35), band(S.H - q.hand.y, [.35, 3], .4)))); add('Finition', f, f > 70 ? 'complète' : 'écourtée', 'Laisse la raquette finir en bas, du côté opposé.', 'c-fin');
+  } else {
+    const p = pre.find(q => q.c.z > q.head.z + .12), lead = p ? (c.tc - p.t) / (c.tc - c.tb) : 0; // 1 = prêt au rebond
+    Object.assign(X, { p: !!p, lead, climb })
+    add('Préparation', p ? band(lead, [.95, 99], .8) : 0, !p ? 'raquette pas reculée' : lead >= .95 ? 'prête au rebond' : (c.tb < p.t ? ((p.t - c.tb).toFixed(1).replace('.', ',') + ' s après le rebond') : 'juste à temps'), 'Prépare plus tôt : raquette en arrière avant que la balle rebondisse.', 'c-prep');
+    const lat = X.lat = (c.P.x - hd.x) * sideX(), sf = band(front, g.impact, .35), sl = band(lat, g.lat, .35); add('Point d\'impact', Math.min(sf, sl), front < 0 ? cm(-front) + ' derrière toi' : cm(front) + ' devant toi', sf <= sl ? (front < g.impact[0] ? `Tu frappes trop tard : prends la balle ${cm(g.impact[0] - front + .05)} plus devant.` : 'Tu frappes trop tôt : laisse venir un peu la balle.') : lat < g.lat[0] ? 'Tu es trop près de la balle : écarte-toi d\'un petit pas.' : 'Tu es trop loin de la balle : rapproche-toi.', sf <= sl ? (front < g.impact[0] ? 'c-tard' : 'c-tot') : lat < g.lat[0] ? 'c-pres' : 'c-loin');
+    add('Bas vers haut', band(climb, g.monte, 18), (climb < 0 ? 'descend de ' : 'monte de ') + Math.abs(Math.round(climb)) + '°', climb < g.monte[0] ? 'Descends la raquette sous la balle, puis remonte en brossant.' : 'Tu brosses trop : traverse davantage la balle vers le filet.', climb < g.monte[0] ? 'c-bas' : 'c-brosse');
+    add('Tamis', band(tilt, g.tamis, 18), tilt > 0 ? 'ouvert de ' + Math.round(tilt) + '°' : 'fermé de ' + Math.round(-tilt) + '°', tilt > g.tamis[1] ? 'Ton tamis est trop ouvert : la balle va partir en l\'air.' : 'Ton tamis est trop fermé : la balle va dans le filet.', tilt > g.tamis[1] ? 'c-ouvert' : 'c-ferme');
+    const one = id() === 'rv1'; X.cross = Math.max(0, ...post.map(q => band((q.hand.x - q.head.x) * s * (one ? 1 : O.coup === 'cd' ? -1 : 1), [one ? .2 : .08, 2], .35))); const f = Math.max(0, ...post.map(q => Math.min(band((q.hand.x - q.head.x) * s * (one ? 1 : O.coup === 'cd' ? -1 : 1), [one ? .2 : .08, 2], .35), band(q.hand.y / S.H, [one ? .85 : .76, 2], .25)))); add('Finition', f, f > 70 ? 'complète' : 'écourtée', one ? 'Finis bras haut et ouvert, sans casser le poignet.' : 'Va au bout : la main finit au-dessus de l\'épaule opposée.', 'c-fin');
+  }
+  const score = Math.round(out.reduce((x, r) => x + r.s, 0) / out.length); return { rows: out, score, kmh: Math.round(c.sp * 3.6), out: c.out, off: c.off, X };
+}
+function drawRows(b, rows, y0, W) { const c = b.c; rows.forEach((r, i) => { const y = y0 + i * 82; text(b, r.k, 50, y, 34, '#fffaf0', 700); c.textAlign = 'right'; text(b, r.val ?? r.s + '/100', W - 50, y, 28, '#c9dcd2'); c.textAlign = 'left'; c.fillStyle = '#245346'; c.fillRect(50, y + 24, W - 100, 14); c.fillStyle = r.s >= 75 ? '#dcf03c' : r.s >= 45 ? '#ffb000' : '#ff6a4d'; c.fillRect(50, y + 24, (W - 100) * Math.max(.02, r.s / 100), 14); }); }
+function finish(c) {
+  const r = analyse(c); S.results.push(r); const w = r.rows.reduce((a, b) => b.s < a.s ? b : a); bg(fb);
+  text(fb, r.score + '/100', 50, 84, 84, '#dcf03c', 900); fb.c.textAlign = 'right'; text(fb, `${S.results.length} sur ${CFG.serie}`, 850, 84, 40); fb.c.textAlign = 'left'; text(fb, `Balle ${r.out}, raquette ${r.kmh} km/h`, 50, 158, 32, '#c9dcd2');
+  const plan = coachPlan(r);
+  drawRows(fb, r.rows, 226, 900); text(fb, w.s < 75 ? w.tip : r.kmh < 60 && /courte|filet/.test(r.out) ? 'Geste propre. Accélère la tête de raquette pour passer le filet.' : r.off > .75 ? 'Geste propre, mais balle excentrée : garde les yeux dessus jusqu\'à l\'impact.' : 'Très propre. Refais exactement la même chose.', 50, 690, 46, '#fffaf0', 700, 800); fb.tex.needsUpdate = true;
+  const tr = R.hist.filter(q => q.t > c.t - .75), st = Math.max(1, tr.length / 60); setDots(myDots, Array.from({ length: Math.min(60, tr.length) }, (_, i) => tr[Math.floor(i * st)].c).filter(q => q.distanceTo(head) > .42)); if (r.score >= 80) snd.ding(); next(); coachDo(plan);
+}
+function next() { S.n++; S.wait = CFG.pause; S.pend = null; if (S.n >= CFG.serie) S.end = now + 3.5; }
+function miss() {
+  const n = ball.near, sw = R.hist.filter(q => q.t > (ball.tc ?? now) - 1.2 && q.sp).reduce((a, b) => b.sp > (a?.sp || 0) ? b : a, null), dt = sw && ball.tc ? sw.t - ball.tc : 0, l = [];
+  if (!sw || sw.sp < 3.5) l.push('Pas de frappe détectée.', 'Lance ton geste quand la balle remonte du rebond.'); else if (dt < -.16) l.push('Trop tôt.', 'Laisse la balle venir à toi avant d\'accélérer.'); else if (dt > .16) l.push('Trop tard.', 'Prépare avant le rebond et déclenche plus tôt.'); else if (n.b) { const dy = n.r.y - n.b.y; l.push(dy > .15 ? 'Raquette trop haute de ' + cm(dy) + '.' : dy < -.15 ? 'Raquette trop basse de ' + cm(-dy) + '.' : 'Tout près : ' + cm(n.d) + ' d\'écart.', 'Garde les yeux sur la balle jusqu\'au cordage.'); }
+  showFb('Manqué', l); S.results.push(null); next(); const no = !sw || sw.sp < 3.5, dy = n.b ? n.r.y - n.b.y : 0, sv = O.coup === 'sv';
+  coachDo(sv ? { say: ['k-rate'] } : no ? { say: ['k-rate0'] } : dt < -.16 ? { say: ['k-rate-tot'] } : dt > .16 ? { say: ['k-rate-tard'], D: 'prep-tard' } : dy > .15 ? { say: ['k-rate-haut'], D: 'plat' } : { say: [dy < -.15 ? 'k-rate-bas' : 'k-rate'] });
+}
+function summary() {
+  const ok = S.results.filter(Boolean), avg = ok.length ? Math.round(S.results.reduce((a, r) => a + (r?.score || 0), 0) / S.results.length) : 0, rec = avg > (REC[id()] || 0); if (rec) { REC[id()] = avg; save(); }
+  S.mode = 'bilan'; K.D = null; fb.m.visible = false; man.position.set(-1.6, 0, -2.3); { const m = ok.length ? ok[0].rows.map((_, i) => ok.reduce((a, o) => a + o.rows[i].s, 0) / ok.length) : [], j = m.indexOf(Math.min(...m)); talk([ok.length < CFG.serie / 2 ? 'k-bilan-rate' : m[j] >= 80 ? 'k-bilan-top' : 'k-bilan' + (O.coup === 'sv' && j < 3 ? 'sv' : '') + j]); }
+  myDots.count = refDots.count = 0; ui.m.visible = true;
+  const draw = ui.redraw = () => {
+    bg(ui); text(ui, avg + '/100', 50, 90, 100, '#dcf03c', 900); ui.c.textAlign = 'right'; text(ui, NAME[id()] + (rec ? ', record battu' : ''), 1050, 66, 38, '#fffaf0', 700); text(ui, `${ok.length} balles touchées sur ${CFG.serie}`, 1050, 118, 32, '#c9dcd2'); ui.c.textAlign = 'left';
+    if (ok.length) { const rows = ok[0].rows.map((r, i) => ({ k: r.k, s: Math.round(ok.reduce((a, o) => a + o.rows[i].s, 0) / ok.length) })), w = rows.reduce((a, b) => b.s < a.s ? b : a), j = rows.indexOf(w), worst = ok.reduce((a, o) => o.rows[j].s < a.rows[j].s ? o : a); drawRows(ui, rows, 210, 1100); text(ui, w.s >= 75 ? 'Geste solide. Passe à des balles plus rapides.' : 'À travailler : ' + worst.rows[j].tip, 50, 670, 42, '#fffaf0', 700, 1000); }
+    else text(ui, 'Commence par « Suivre le geste », puis reviens avec des balles lentes.', 50, 300, 46, '#fffaf0', 700, 1000);
+    btn(ui, 'Encore une série', 50, 830, 600, 120, false, start, true); btn(ui, 'Menu', 670, 830, 380, 120, false, menu); ui.tex.needsUpdate = true;
+  }; draw();
+}
+/* ---------- le coach : choisit la cause, l'explique, la remontre ---------- */
+const K = { D: null, t: 0, count: {}, prev: -1, ang: Math.PI, tagS: '' }, tag = board(560, 130, .95);
+const len = k => clips[k]?.dur || (MOTS[k] || DG[k]?.t || TX?.conseils?.[k] || '').length / 13.5;
+function coachSpot() { man.visible = true; man.position.set(S.anchor.x - sideX() * 1.05, 0, S.anchor.z - 2.7); }
+function preload() { if (!O.voix) return; const sv = O.coup === 'sv'; for (const k of [...Object.keys(DG).filter(k => k.startsWith('sv-') === sv), ...Object.keys(MOTS)]) load(k); }
+function faultKey(r) { // la première cause dans l'ordre du geste passe avant ses conséquences
+  const w = r.rows, X = r.X, g = GOAL[id()]; let i = w.findIndex(q => q.s < 60); if (i < 0) { const m = w.reduce((a, b) => b.s < a.s ? b : a); if (m.s >= 75) return null; i = w.indexOf(m); }
+  if (O.coup === 'sv') return [i, [X.ap < .7 * S.k ? 'sv-lbas' : 'sv-lhaut', X.low > S.H ? 'sv-boucle0' : 'sv-boucle1', X.hi < .58 * S.k ? 'sv-bas' : X.front < g.impact[0] ? 'sv-derriere' : 'sv-devant', X.tilt > g.tamis[1] ? 'sv-ouvert' : 'sv-ferme', 'sv-fin'][i]];
+  const late = w[1].s < 75 && X.front < g.impact[0]; if (i === 0) return [0, late ? 'cause-prep' : X.p ? 'prep-tard' : 'prep-non'];
+  const sl = band(X.lat, g.lat, .35), sf = band(X.front, g.impact, .35);
+  return [i, ['', sf <= sl ? (X.front < g.impact[0] ? (X.front < .02 ? 'tard-gros' : 'tard') : 'tot') : X.lat < g.lat[0] ? 'pres' : 'loin', X.climb < 0 ? 'descend' : X.climb < g.monte[0] ? 'plat' : 'brosse', X.tilt > g.tamis[1] ? 'ouvert' : 'ferme', X.cross >= 95 ? 'fin-bas' : 'fin'][i]];
+}
+let good = 0;
+function coachPlan(r) {
+  const f = faultKey(r), sv = O.coup === 'sv', fixed = K.prev >= 0 && r.rows[K.prev].s >= 80 ? 'k-mieux' + (sv && K.prev < 3 ? 'sv' : '') + K.prev : ''; r.fault = f?.[1];
+  if (!f) { K.prev = -1; return { say: [fixed || (r.X.frein ? 'k-frein' : r.kmh < 60 && /courte|filet/.test(r.out) ? 'k-vite' : r.off > .75 ? 'k-centre' : 'k-bien' + (good++ % 4 + 1))] }; }
+  const [row, key] = f; K.prev = row; if (fixed) return { say: [fixed, r.rows[row].a], D: key };
+  const n = K.count[key] = (K.count[key] || 0) + 1; if (n >= 3 && S.n < CFG.serie - 2) { K.count[key] = 0; return { say: ['k-stop'], drill: true }; }
+  return n === 1 ? { say: [key], D: key } : { say: ['k-encore', r.rows[row].a], D: key };
+}
+function coachDo(p) { talk(p.say); const d = p.say.reduce((a, k) => a + len(k) + .25, 0); S.wait = Math.max(CFG.pause, O.voix ? d + 1.6 : p.D ? 8 : 0); if (S.end) S.end = now + Math.max(3.5, d + .5); K.D = p.D ? DG[p.D] : null; K.t = 0; if (p.drill) S.drillAt = now + .1; }
+function startDrill() { // la même faute trois fois : on la travaille sans balle
+  S.drillAt = 0; ball.on = false; myDots.count = 0; K.D = null; hideDemo(); S.mode = 'guide'; S.drill = 3; S.gs = .4; S.sync = []; S.near = []; S.ds = []; S.u = S.lu = 0; S.wait = len('k-stop') + .3; ghost.visible = true; man.position.set(S.anchor.x - sideX() * 1.7, 0, S.anchor.z - 2.6); man.rotation.y = 0; phaseFb(); placeFb();
+}
+function endDrill() { S.drill = 0; S.mode = 'balles'; ghost.visible = false; hideDemo(); coachSpot(); talk(['k-reprise']); K.D = null; S.wait = len('k-reprise') + 1.5; showFb('On reprend', ['Garde la même sensation qu\'avec la raquette bleue.']); }
+function setTag(t, col) { if (K.tagS === t) return; K.tagS = t; tag.m.visible = !!t; if (!t) return; const c = tag.c; c.clearRect(0, 0, 560, 130); c.fillStyle = col; c.beginPath(); c.roundRect(0, 0, 560, 130, 40); c.fill(); c.textAlign = 'center'; c.textBaseline = 'middle'; c.font = F(64, 900); c.fillStyle = '#12382f'; c.fillText(t, 280, 68); tag.tex.needsUpdate = true; }
+function coach(dt) { // joue la faute en rouge puis le bon geste en vert, sinon il te regarde
+  const D = K.D, busy = D && !ball.on && !hands.some(h => h.toss) && (O.coup === 'sv' || S.wait > 1.3 || S.end); let ang = Math.atan2(man.position.x - head.x, man.position.z - head.z); hideDemo();
+  if (busy) {
+    K.t += dt; const [a, b] = D.mv, mt = Math.max(1, (b - a) * 4.5), hold = 1.1, per = 2 * (mt + hold), tt = K.t % per, bad = tt < mt + hold, x = clamp((bad ? tt : tt - mt - hold) / mt, 0, 1), flip = O.coup === 'cd' || O.coup === 'sv' ? 1 : -1, e = bad && D.err ? [D.err[0] * flip, ...D.err.slice(1)] : null; let u = lerp(a, b, ease(x)); if (bad && D.stop) u = Math.min(u, D.stop);
+    const p = poseMan(id(), u, O.main, e); if (bad && D.tilt) { const w = D.tilt * Math.PI / 180 * Math.exp(-(((u - .68) / .12) ** 2)), n = V(1, 0, 0).applyQuaternion(coachRacket.quaternion), y = V(0, 1, 0).applyQuaternion(coachRacket.quaternion); coachRacket.rotateZ(w * Math.sign(y.y || 1) * (n.z > 0 ? -1 : 1)); }
+    setRibbon(id(), a, u, O.main, bad ? 0xff4a2f : 0x7dff9a, e); const v = D.vue === 180 ? 180 : D.vue * (O.coup === 'cd' ? -1 : 1) * O.main; ang = v * Math.PI / 180; setTag(bad ? 'Toi' : 'Le bon geste', bad ? '#ff8a6b' : '#7dff9a'); tag.m.position.set(man.position.x, O.coup === 'sv' ? 2.95 : 2.12, man.position.z); tag.m.lookAt(head);
+    man.updateMatrixWorld(true); spot.visible = x > .55; const q = { tete: p.center, main: p.hand, off: p.off, epaules: V(0, 1.32, 0), genoux: V(0, .52, 0), coude: B.arms[0][3].position }[D.spot]; spot.position.copy(q).applyMatrix4(man.matrixWorld); spot.scale.setScalar(({ tete: .25, epaules: .33 }[D.spot] || .13) * (1 + .07 * Math.sin(now * 6))); spot.lookAt(head); spot.material.color.setHex(bad ? 0xff4a2f : 0x7dff9a);
+    if (O.coup === 'sv' && K.t > per * 2) K.D = null;
+  } else { poseMan(id(), .015 + .015 * Math.sin(now * 1.6), O.main); setTag(''); }
+  K.ang += Math.atan2(Math.sin(ang - K.ang), Math.cos(ang - K.ang)) * Math.min(1, dt * 5); man.rotation.y = K.ang;
+  if (src) { const j = Math.abs(Math.sin(now * 11) * Math.sin(now * 4.3)); B.head.rotation.x += .05 * Math.sin(now * 5); mouth.scale.y = .004 + .014 * j; } else mouth.scale.y = .004;
+}
+function rally(dt) {
+  if (S.drillAt && now > S.drillAt) return startDrill(); coach(dt);
+  const prev = ball.p?.clone();
+  if (ball.on) {
+    fly(ball, dt) && snd.bounce(ball.p); ball.m.position.copy(ball.p); if (!ball.hit && R.ok) tryHit(prev);
+    if (ball.apex && !ball.hit && ball.p.y > ball.apex.y) ball.apex.copy(ball.p);
+    if (!ball.hit && ball.kind === 'feed' && ball.p.z > head.z + .9) { ball.on = false; miss(); }
+    if (!ball.hit && ball.kind === 'toss' && ball.p.y < .1) { ball.on = false; if (R.hist.some(q => q.t > ball.t0 && q.sp > 6)) miss(); }
+    if (ball.hit && (now - (S.pend?.t ?? now - 9) > 4 && !S.pend || ball.p.z < FAR - 8 || ball.p.y > 40)) ball.on = false;
+  }
+  if (S.pend && now - S.pend.t > .9) finish(S.pend);
+  const th = hands.find(h => h.toss); ball.m.visible = ball.on || !!th; if (th && !ball.on) ball.m.position.copy(th.hist.at(-1)?.p || head);
+  if (S.end) { if (now > S.end) { S.end = 0; ball.on = false; summary(); } return; }
+  if (O.coup !== 'sv' && !S.pend && (!ball.on || ball.hit)) { S.wait -= dt; if (S.wait < .9 && !S.beep) { S.beep = true; lamp.material.color.setHex(0xff4a2f); snd.tick(); } if (S.wait <= 0) { S.beep = false; myDots.count = 0; feed(); } }
+  if (O.coup === 'sv' && th) myDots.count = 0;
+}
+
+/* ---------- sons ---------- */
+let AC, nb; function audio() { try { AC ||= new (window.AudioContext || window.webkitAudioContext)(); AC.resume(); if (!nb) { nb = AC.createBuffer(1, AC.sampleRate / 2, AC.sampleRate); const d = nb.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; } } catch (e) { AC = null; } }
+const env = (v, d) => { const g = AC.createGain(), t = AC.currentTime; g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(.001, t + d); g.connect(AC.destination); return g; }, tone = (f, f2, d, v, type = 'sine') => { if (!AC) return; const o = AC.createOscillator(), t = AC.currentTime; o.type = type; o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(f2, t + d); o.connect(env(v, d)); o.start(); o.stop(t + d); }, hiss = (f, d, v) => { if (!AC) return; const s = AC.createBufferSource(), q = AC.createBiquadFilter(); s.buffer = nb; q.type = 'bandpass'; q.frequency.value = f; s.connect(q).connect(env(v, d)); s.start(); s.stop(AC.currentTime + d); };
+const snd = { hit: p => { tone(420, 170, .1, .6 * p, 'triangle'); hiss(1400, .07, .9 * p); }, bounce: p => { const v = .35 / (1 + p.distanceTo(head) * .12); tone(190, 80, .09, v); hiss(500, .06, v); }, pop: () => { tone(150, 60, .12, .3); hiss(700, .1, .25); }, tick: () => tone(700, 690, .07, .15), ding: () => { tone(784, 780, .35, .2); setTimeout(() => tone(1175, 1170, .5, .2), 110); } };
+
+/* ---------- voix ---------- */
+const clips = {}; let src = null, srcK = '';
+function load(k) { return clips[k] ||= (async () => { audio(); const r = await fetch('voix/' + k + '.mp3'); if (!r.ok) throw 0; const b = await AC.decodeAudioData(await r.arrayBuffer()); clips[k].dur = b.duration; return b; })().catch(() => null); }
+let tok = 0; async function talk(list) { hush(); if (!O.voix || !TX) return; const my = tok; for (const k of list) { const b = await load(k); if (my !== tok) return; if (!b || !AC) continue; await new Promise(ok => { const n = AC.createBufferSource(), g = AC.createGain(); n.buffer = b; g.gain.value = 1.1; n.connect(g).connect(AC.destination); n.onended = () => { if (src === n) src = null; ok(); }; n.start(); src = n; }); if (my !== tok) return; } }
+function hush() { tok++; srcK = ''; try { src?.stop(); } catch (e) {} src = null; }
+async function say(k, from = 0) { hush(); if (!O.voix || !TX) return; srcK = k; const b = await load(k); if (!b || srcK !== k || !AC) return; const n = AC.createBufferSource(), g = AC.createGain(); n.buffer = b; g.gain.value = 1.1; n.connect(g).connect(AC.destination); if (from < b.duration) n.start(0, from); src = n; }
+
+/* ---------- leçons et aperçus ---------- */
+const C = { list: [], i: 0, t: 0, play: true, kind: '', ang: -2.4, pt: 0 };
+function hideDemo() { ribbon.visible = demoGhost.visible = dball.visible = spot.visible = false; }
+function openCours(kind) {
+  if (!TX) { if (inXR()) { ui.m.visible = false; showFb('Leçon indisponible', ['Le fichier textes.js n\'a pas pu être chargé.', 'Recharge la page.']); } return; }
+  audio(); hush(); const A = TX.apercu, b = O.coup === 'sv' ? A.service : A.balles; C.kind = kind; C.list = kind === 'lecon' ? TX[id()] : !inXR() ? [...A.guide, ...b] : O.exo === 'balles' ? b : A[O.exo];
+  if (inXR()) { measure(); S.mode = 'cours'; ui.m.visible = ghost.visible = false; refDots.count = myDots.count = 0; ball.on = ball.m.visible = false; man.visible = true; man.position.set(S.anchor.x - .45, 0, S.anchor.z - 2.35); fb.m.position.set(S.anchor.x + 1.35, 1.45, S.anchor.z - 2); fb.m.lookAt(S.anchor.x, 1.5, S.anchor.z); fb.m.visible = true; }
+  C.play = true; go(0);
+}
+function go(i) { C.i = clamp(i, 0, C.list.length - 1); C.t = 0; C.play = true; const s = C.list[C.i]; say(s.k); if (C.list[C.i + 1]) load(C.list[C.i + 1].k); drawCours(); }
+function pauseCours() { C.play = !C.play; C.play ? say(C.list[C.i].k, C.t) : hush(); drawCours(); }
+function drawCours() {
+  const s = C.list[C.i], last = C.i === C.list.length - 1;
+  if (!inXR()) { $('pn').textContent = s.n; $('pt').textContent = s.c; $('c-prev').disabled = !C.i; $('c-next').disabled = last; $('c-pause').textContent = C.play ? 'Pause' : 'Reprendre'; return; }
+  bg(fb); fb.redraw = drawCours; text(fb, s.n, 50, 90, 62, s.err ? '#ff8a6b' : '#dcf03c', 900, 800);
+  if (s.rows) { text(fb, 'Exemple', 50, 160, 32, '#c9dcd2'); drawRows(fb, [['Préparation', 100, 'prête au rebond'], ["Point d'impact", 58, '12 cm devant toi'], ['Bas vers haut', 90, 'monte de 22°'], ['Tamis', 82, 'ouvert de 7°'], ['Finition', 100, 'complète']].map(([k, s, val]) => ({ k, s, val })), 215, 900); } else text(fb, s.c, 50, 210, 60, '#fffaf0', 700, 800);
+  C.list.forEach((q, i) => { fb.c.fillStyle = i <= C.i ? '#dcf03c' : '#245346'; const w = 800 / C.list.length; fb.c.fillRect(50 + i * w, 628, w - 8, 12); });
+  btn(fb, 'Précédent', 50, 665, 256, 92, false, () => go(C.i - 1)); btn(fb, C.play ? 'Pause' : 'Reprendre', 322, 665, 256, 92, false, pauseCours); btn(fb, last ? 'Revoir' : 'Suivant', 594, 665, 256, 92, false, () => go(last ? 0 : C.i + 1));
+  btn(fb, C.kind === 'lecon' ? 'À moi de jouer' : 'Commencer', 50, 775, 528, 92, false, () => { hush(); if (C.kind === 'lecon') { O.exo = 'guide'; save(); } start(); }, true); btn(fb, 'Menu', 594, 775, 256, 92, false, menu); fb.tex.needsUpdate = true;
+}
+function demoBall(d) { // d = secondes avant (négatif) ou après l'impact, dans le repère du joueur
+  const c = pose(id(), .68, 1, O.main).center, q = dball.position; q.copy(c); dball.visible = true;
+  if (d > 0) { q.add(V(0, 3 * d - 4.9 * d * d, -16 * d)); dball.visible = d < 1.2; } else if (O.coup === 'sv') { if (d > -.59) q.y += .25 - 4.9 * (d + .226) ** 2; else q.copy(pose('sv', clamp(.68 + d / 2.2, 0, 1), 1, O.main).off).y += .05; }
+  else { const tb = -.54; if (d > tb) q.y = Math.max(.034, c.y - (-1.25) * d - 4.9 * d * d); else q.y = Math.max(.034, 5.6 * (tb - d) - 4.9 * (tb - d) ** 2 + .034); q.z += d > tb ? 10 * d : 10 * tb + 14 * (d - tb); if (d < -1.5) dball.visible = false; }
+}
+const ease = x => x * x * (3 - 2 * x);
+function cours(dt) {
+  const s = C.list[C.i], M = MOVES[id()]; if (C.play) C.t += dt; C.pt += dt; const L = (O.voix && clips[s.k]?.dur) || s.t.length / 13.5; let u, u0, done, cyc;
+  if (s.mv) { const mt = Math.max(.7, (s.mv[1] - s.mv[0]) * 5.5), per = mt + 2.4, tt = C.t % per; u0 = s.mv[0]; u = lerp(u0, s.mv[1], ease(clamp(tt / mt, 0, 1))); cyc = tt / mt; done = C.t > L + .9; }
+  else { const mt = M.dur / s.r, lead = s.ball && O.coup !== 'sv' ? .9 / s.r : 0, per = lead + mt + 1, tt = C.t % per; C.lead = (tt - lead) / mt; u0 = .25; u = clamp(C.lead, 0, 1); cyc = u; done = C.t > Math.max(L + .9, per * (s.r > .7 ? 3 : 1) - .1); }
+  poseMan(id(), u, O.main, s.err); const p = pose(id(), u, 1, O.main), col = s.err ? 0xff4a2f : s.good ? 0x7dff9a : 0xffffff; setRibbon(id(), u0, u, O.main, col, s.err); demoGhost.visible = !!s.ghost;
+  if (s.ghost) { const g = Math.min(1, u + .05); setRacket(demoGhost, id(), g, 1, O.main, V()); demoGhost.userData.m.color.setHex(u > .02 && u < .99 ? 0x2fb45a : 0x1f6feb); }
+  dball.visible = false; if (s.ball) { const U = s.mv ? u : C.lead; let d = (U - .68) * M.dur; if (s.err && O.coup !== 'sv') { demoBall(Math.min(0, d)); dball.position.z += s.err[2] * ease(clamp((u - .5) / .18, 0, 1)); } else { demoBall(s.mv ? Math.min(0, d) : d); if (s.err) dball.position.y += s.err[1] * ease(clamp((u - .5) / .18, 0, 1)); } if (s.mv && O.coup !== 'sv' && d < -.5) dball.visible = false; }
+  const tgt = (s.vue === 180 ? 180 : s.vue * O.main) * Math.PI / 180, da = Math.atan2(Math.sin(tgt - C.ang), Math.cos(tgt - C.ang)); C.ang += da * Math.min(1, dt * 2.6);
+  if (inXR()) man.rotation.y = C.ang; man.updateMatrixWorld(true);
+  spot.visible = !!s.spot && C.play && cyc > .55; if (spot.visible) { const q = { tete: poseCenter(p, u, s.err), main: p.hand, off: p.off, epaules: V(0, 1.32, 0), genoux: V(0, .52, 0), coude: B.arms[0][3].position }[s.spot]; spot.position.copy(q).applyMatrix4(man.matrixWorld); const k = { tete: .25, epaules: .33, genoux: .33 }[s.spot] || .13; spot.scale.setScalar(k * (1 + .07 * Math.sin(C.pt * 6))); spot.lookAt(inXR() ? head : camera.position); spot.material.color.setHex(s.err ? 0xff4a2f : 0xdcf03c); }
+  if (done && C.play && C.i < C.list.length - 1) go(C.i + 1);
+}
+const poseCenter = (p, u, e) => { return e ? p.center.clone().add(eo(e, u, O.main)) : p.center; };
+
+/* ---------- vue sans casque ---------- */
+let az = 2.5, el = .12, drag = null, played = 0; const cvs = renderer.domElement;
+cvs.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; cvs.setPointerCapture(e.pointerId); }); cvs.addEventListener('pointermove', e => { if (!drag) return; az -= (e.clientX - drag[0]) * .008; el = clamp(el + (e.clientY - drag[1]) * .005, .02, 1.2); drag = [e.clientX, e.clientY]; S.touch = now; }); for (const n of ['pointerup', 'pointercancel']) cvs.addEventListener(n, () => { drag = null; });
+const chips = () => document.querySelectorAll('#row button').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === O.coup));
+document.querySelectorAll('#row button').forEach(b => b.onclick = () => { O.coup = b.dataset.s; save(); S.u = 0; S.pi = -1; chips(); if (S.vue !== 'libre') openCours(S.vue); });
+function setVue(m) { S.vue = m; S.u = 0; S.pi = -1; hush(); hideDemo(); document.querySelectorAll('#modes button').forEach(b => b.setAttribute('aria-pressed', b.dataset.m === m)); $('ctl').hidden = m === 'libre'; $('lsp').hidden = m !== 'libre'; $('vr').hidden = $('note').hidden = m !== 'libre' && $('vr').disabled; if (m !== 'libre') openCours(m); }
+document.querySelectorAll('#modes button').forEach(b => { b.onclick = () => setVue(b.dataset.m); if (!TX && b.dataset.m !== 'libre') b.disabled = true; });
+$('c-prev').onclick = () => go(C.i - 1); $('c-next').onclick = () => go(C.i + 1); $('c-pause').onclick = pauseCours; document.addEventListener('visibilitychange', () => { if (document.hidden && C.play && (S.mode === 'cours' || S.mode === 'vue' && S.vue !== 'libre')) pauseCours(); });
+$('speed').oninput = () => { $('sv').textContent = $('speed').value + ' %'; };
+function vue(dt) {
+  if (S.vue !== 'libre') { cours(dt); if (!drag) { az += Math.atan2(Math.sin(-C.ang - az), Math.cos(-C.ang - az)) * Math.min(1, dt * 1.6) * (now - (S.touch ?? -9) > 5 ? 1 : 0); } }
+  else { const m = MOVES[id()], q = $('speed').value / 100; S.u += dt * q / m.dur; if (S.u > 1 + .5 * q) S.u = -.5 * q; const u = clamp(S.u, 0, 1); poseMan(id(), u, O.main); setRibbon(id(), Math.max(0, u - .3), u, O.main, 0xffffff); demoBall((S.u - .68) * m.dur); const i = phaseIdx(u); if (i !== S.pi) { S.pi = i; [$('pn').textContent, $('pt').textContent] = m.phases[i]; } }
+  const sv = O.coup === 'sv', ty = sv ? 1.38 : 1.08, r = (sv ? 3.9 : 3.15) / clamp(camera.aspect, .6, 1); camera.position.set(Math.sin(az) * Math.cos(el) * r, ty + Math.sin(el) * r, Math.cos(az) * Math.cos(el) * r); camera.lookAt(0, ty, 0);
+}
+function toVue() { S.mode = 'vue'; setTag(''); K.D = null; ball.m.visible = false; man.rotation.y = 0; setVue('libre'); S.u = 0; S.pi = -1; ball.on = false; ui.m.visible = fb.m.visible = ghost.visible = false; refDots.count = myDots.count = 0; man.visible = true; man.position.set(0, 0, 0); racket.visible = false; hands.forEach(h => { h.laser.visible = h.mitt.visible = false; }); $('panel').hidden = false; chips(); resize(); }
+
+/* ---------- entrée en VR ---------- */
+let align = -1; const vrOff = t => { $('vr').textContent = 'VR indisponible ici'; $('note').textContent = t; };
+async function enterVR() {
+  audio(); try { const s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] }); s.addEventListener('end', () => { rig.position.set(0, 0, 0); rig.rotation.y = 0; camera.scale.set(1, 1, 1); toVue(); });
+    await renderer.xr.setSession(s); renderer.xr.getReferenceSpace()?.addEventListener?.('reset', () => { align = 5; }); align = 8; racket.visible = true; hands.forEach(h => { h.mitt.visible = true; }); menu(); } catch (e) { $('note').textContent = 'Le casque a refusé la session VR : ' + e.message; }
+}
+function alignRig() { const p = camera.position, q = new T.Euler().setFromQuaternion(camera.quaternion, 'YXZ'), o = V(p.x, 0, p.z).applyAxisAngle(up, -q.y); rig.rotation.y = -q.y; rig.position.set(-o.x, 0, -o.z); }
+(async () => { const here = 'Pour la VR, ouvre cette page dans le navigateur du casque, hors de claude.ai, en HTTPS ou sur localhost.'; if (!navigator.xr) return vrOff(here); try { if (await navigator.xr.isSessionSupported('immersive-vr')) { $('vr').disabled = false; $('vr').textContent = 'Entrer en VR'; } else vrOff(here); } catch (e) { vrOff(here); } resize(); })();
+$('vr').onclick = enterVR;
+
+/* ---------- boucle ---------- */
+function step(dt, t) { tick(dt, t); blob.visible = ball.m.visible && S.mode === 'balles'; if (blob.visible) { blob.position.x = ball.m.position.x; blob.position.z = ball.m.position.z; blob.scale.setScalar(.045 + ball.m.position.y * .025); } }
+function tick(dt, t) {
+  now = t; if (S.mode === 'vue') return vue(dt); if (inXR() && align > 0 && --align === 0) alignRig();
+  rig.updateMatrixWorld(true); camera.getWorldPosition(head); readRacket(); const hv = new Map([[ui, -1], [fb, -1]]);
+  for (const h of hands) { if (!h.src) continue; h.hist.push({ t: now, p: h.grip.getWorldPosition(V()).add(V(0, .04, 0)) }); if (h.hist.length > 8) h.hist.shift(); const b = !!(h.src.gamepad?.buttons[4]?.pressed || h.src.gamepad?.buttons[5]?.pressed); if (b && !h.btnWas) menu(); h.btnWas = b; h.laser.visible = pointing(); if (h.laser.visible) { if (pick(h)) hv.set(h.b, h.hi); h.laser.scale.z = h.dist || 3; } }
+  for (const [b, i] of hv) if (b.m.visible && b.btns.length && b.hover !== i) { b.hover = i; b.redraw?.(); }
+  if (S.mode !== 'cours' && S.mode !== 'balles') { spot.visible = false; setTag(''); } if (S.mode === 'menu' || S.mode === 'bilan') coach(dt); if (S.mode === 'cours') cours(dt); else if (S.mode === 'guide') guide(dt); else if (S.mode === 'balles') rally(dt); else ball.m.visible = false;
+}
+let last = 0; function loop(ms) { const t = ms / 1000, dt = clamp(t - last, 0, .05); last = t; const s = renderer.xr.getSession(); if (!s || s.visibilityState === 'visible') step(dt, inXR() ? t : now + dt); renderer.render(scene, camera); }
+window.jeu = { S, O, R, REC, ROLL, ball, hands, ui, fb, step, start, menu, openCours, setVue, go, C, clips, man, drawCours, K, DG, coachDo, coach, faultKey, pose, faceNormal, toss, head, renderer, scene, camera, setFake: f => { fake = f; }, T, get now() { return now; } };
+toVue(); renderer.setAnimationLoop(loop); document.fonts?.load('700 40px Rubik').then(() => ui.m.visible && ui.redraw?.()).catch(() => {});
+</script>
+</body>
+</html>
